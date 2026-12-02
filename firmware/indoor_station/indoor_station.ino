@@ -1,0 +1,1595 @@
+/*
+ * ============================================================================
+ *  Двухблочная метеостанция на ESP32 — ПРОШИВКА КОМНАТНОГО (ВНУТРЕННЕГО) БЛОКА
+ * ============================================================================
+ *  Плата:      ESP32 DevKit V1 (30 pin, ESP32-WROOM-32)
+ *  Среда:      Arduino IDE (поддержка ESP32 Arduino Core 2.x и 3.x)
+ *  Внешние библиотеки НЕ требуются (все драйверы I2C/DS1302/LCD встроенные).
+ *
+ *  Подключение выводов (согласно таблице 4.1 пояснительной записки и netlist):
+ *    - I2C (100 кГц): SDA = GPIO21, SCL = GPIO22
+ *        * AHT20 (0x38) — температура и влажность в помещении
+ *        * BMP280 (0x76 / 0x77) — атмосферное давление
+ *        * LCD 2004 с PCF8574 (автопоиск 0x27 / 0x3F) — дисплей 20x4
+ *    - Часы DS1302 (3-проводной интерфейс):
+ *        * RST (CE) = GPIO16
+ *        * DAT (IO) = GPIO17
+ *        * CLK      = GPIO19
+ *    - Кнопки управления (активный LOW, внутренняя подтяжка INPUT_PULLUP):
+ *        * SB1 MENU = GPIO27
+ *        * SB2 UP   = GPIO14
+ *        * SB3 DOWN = GPIO13
+ *        * SB4 BACK = GPIO32
+ *    - Светодиоды (активный HIGH):
+ *        * HL1 Зелёный (статус / сердцебиение) = GPIO25
+ *        * HL2 Синий   (приём BLE-пакета)      = GPIO26
+ *        * HL3 Красный (тревога / ошибка)      = GPIO33
+ *    - Звук (пассивный пьезоизлучатель через 330 Ом на GND):
+ *        * HA1 BUZZER = GPIO18
+ *
+ *  Формат BLE Advertising (Manufacturer Specific Data, 12 байт) от уличного блока:
+ *    [0..1]  0xFF, 0xFF        — тестовый Company ID (little-endian 0xFFFF)
+ *    [2..3]  'W', 'S' (0x57, 0x53) — сигнатура метеостанции
+ *    [4]     0x01              — версия протокола
+ *    [5]     seq (uint8_t)     — счётчик пакетов уличного блока
+ *    [6..7]  temp_x100 (int16) — температура * 100 (например -1234 = -12.34 °C), INT16_MIN = ошибка
+ *    [8..9]  hum_x10  (uint16) — влажность * 10 (например 654 = 65.4 %), 0xFFFF = ошибка
+ *    [10]    flags (uint8_t)   — bit0: ошибка DHT22; bit1: внеочередной пакет по кнопке SB5
+ *    [11]    crc8 (uint8_t)    — CRC-8 (полином 0x31, init 0xFF) по байтам [2..10]
+ * ============================================================================
+ */
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <Preferences.h>
+#include <BLEDevice.h>
+#include <BLEUtils.h>
+#include <BLEScan.h>
+#include <BLEAdvertisedDevice.h>
+#include <math.h>
+#include <string.h>
+
+// ============================================================================
+//  1. НАЗНАЧЕНИЕ ВЫВОДОВ (GPIO)
+// ============================================================================
+static const uint8_t PIN_I2C_SDA   = 21;
+static const uint8_t PIN_I2C_SCL   = 22;
+
+static const uint8_t PIN_RTC_RST   = 16;
+static const uint8_t PIN_RTC_DAT   = 17;
+static const uint8_t PIN_RTC_CLK   = 19;
+
+static const uint8_t PIN_LED_GREEN = 25;  // HL1
+static const uint8_t PIN_LED_BLUE  = 26;  // HL2
+static const uint8_t PIN_LED_RED   = 33;  // HL3
+static const uint8_t PIN_BUZZER    = 18;  // HA1
+
+static const uint8_t PIN_BTN_MENU  = 27;  // SB1
+static const uint8_t PIN_BTN_UP    = 14;  // SB2
+static const uint8_t PIN_BTN_DOWN  = 13;  // SB3
+static const uint8_t PIN_BTN_BACK  = 32;  // SB4
+
+// Тайминги и параметры
+static const uint32_t BLE_TIMEOUT_MS         = 180000UL;  // 180 с (согласно табл. 3.2 записки)
+static const uint32_t SENSOR_PERIOD_MS       = 2000UL;    // опрос AHT20/BMP280 каждые 2 с
+static const uint32_t BLE_SCAN_TIME_S        = 4;         // длительность окна сканирования BLE
+static const uint32_t STATS_SAVE_INTERVAL_MS = 600000UL;  // запись min/max статистики в NVS не чаще раз в 10 мин
+
+// ============================================================================
+//  2. ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ CRC И СОВМЕСТИМОСТИ ESP32 CORE 2.x / 3.x
+// ============================================================================
+static uint8_t calcCrc8(const uint8_t* data, size_t len) {
+  uint8_t crc = 0xFF;
+  for (size_t i = 0; i < len; ++i) {
+    crc ^= data[i];
+    for (uint8_t b = 0; b < 8; ++b) {
+      crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x31) : (uint8_t)(crc << 1);
+    }
+  }
+  return crc;
+}
+
+// Перегрузки для прозрачной совместимости String (Core 3.x) и std::string (Core 2.x)
+static inline const uint8_t* mfgBytes(const std::string& s, size_t& outLen) {
+  outLen = s.length();
+  return reinterpret_cast<const uint8_t*>(s.data());
+}
+static inline const uint8_t* mfgBytes(const String& s, size_t& outLen) {
+  outLen = s.length();
+  return reinterpret_cast<const uint8_t*>(s.c_str());
+}
+
+// ============================================================================
+//  3. ДРАЙВЕР ДИСПЛЕЯ LCD 2004 ЧЕРЕЗ I2C-АДАПТЕР PCF8574 (0x27 / 0x3F)
+// ============================================================================
+class Lcd2004I2C {
+public:
+  bool begin() {
+    _addr = probeAddress();
+    _present = (_addr != 0);
+    if (!_present) return false;
+
+    delay(50);
+    writeExpander(_backlight ? BL_BIT : 0x00);
+    delay(20);
+
+    // Стандартная последовательность инициализации HD44780 в 4-битном режиме
+    write4Bits(0x30);
+    delayMicroseconds(4500);
+    write4Bits(0x30);
+    delayMicroseconds(150);
+    write4Bits(0x30);
+    delayMicroseconds(150);
+    write4Bits(0x20);
+    delayMicroseconds(150);
+
+    command(0x28);  // 4-bit, 2+ lines, 5x8 font
+    command(0x08);  // Display OFF
+    clear();
+    command(0x06);  // Entry mode: increment
+    command(0x0C);  // Display ON, cursor OFF, blink OFF
+
+    loadCustomChars();
+    return true;
+  }
+
+  bool isPresent() const { return _present; }
+  uint8_t address() const { return _addr; }
+
+  void setBacklight(bool on) {
+    _backlight = on;
+    if (_present) writeExpander(_backlight ? BL_BIT : 0x00);
+  }
+  bool getBacklight() const { return _backlight; }
+
+  void clear() {
+    for (uint8_t r = 0; r < 4; ++r) {
+      memset(_cache[r], ' ', 20);
+      _cache[r][20] = '\0';
+    }
+    if (!_present) return;
+    command(0x01);
+    delayMicroseconds(2000);
+  }
+
+  void printLine(uint8_t row, const char* text) {
+    if (!_present || row >= 4) return;
+    char buf[21];
+    size_t len = strlen(text);
+    for (uint8_t i = 0; i < 20; ++i) {
+      buf[i] = (i < len && text[i] != '\0') ? text[i] : ' ';
+    }
+    buf[20] = '\0';
+
+    if (memcmp(_cache[row], buf, 20) == 0) return;  // без перерисовки неизменной строки
+    memcpy(_cache[row], buf, 21);
+
+    static const uint8_t rowOffsets[4] = {0x00, 0x40, 0x14, 0x54};
+    command((uint8_t)(0x80 | rowOffsets[row]));
+    for (uint8_t i = 0; i < 20; ++i) {
+      writeChar((uint8_t)buf[i]);
+    }
+  }
+
+  void fillTestPattern() {
+    if (!_present) return;
+    for (uint8_t r = 0; r < 4; ++r) {
+      char line[21];
+      memset(line, '#', 20);
+      line[20] = '\0';
+      printLine(r, line);
+    }
+  }
+
+private:
+  static const uint8_t RS_BIT = 0x01;
+  static const uint8_t EN_BIT = 0x04;
+  static const uint8_t BL_BIT = 0x08;
+
+  uint8_t _addr = 0;
+  bool _present = false;
+  bool _backlight = true;
+  char _cache[4][21] = {{0}};
+
+  uint8_t probeAddress() {
+    const uint8_t candidates[2] = {0x27, 0x3F};
+    for (uint8_t a : candidates) {
+      Wire.beginTransmission(a);
+      if (Wire.endTransmission() == 0) return a;
+    }
+    return 0;
+  }
+
+  void writeExpander(uint8_t data) {
+    Wire.beginTransmission(_addr);
+    Wire.write(data | (_backlight ? BL_BIT : 0x00));
+    Wire.endTransmission();
+  }
+
+  void pulseEnable(uint8_t data) {
+    writeExpander((uint8_t)(data | EN_BIT));
+    delayMicroseconds(1);
+    writeExpander((uint8_t)(data & ~EN_BIT));
+    delayMicroseconds(40);
+  }
+
+  void write4Bits(uint8_t value) {
+    writeExpander(value);
+    pulseEnable(value);
+  }
+
+  void send(uint8_t value, uint8_t mode) {
+    uint8_t highNib = (uint8_t)(value & 0xF0);
+    uint8_t lowNib  = (uint8_t)((value << 4) & 0xF0);
+    write4Bits((uint8_t)(highNib | mode));
+    write4Bits((uint8_t)(lowNib | mode));
+  }
+
+  void command(uint8_t cmd) { send(cmd, 0x00); }
+  void writeChar(uint8_t ch) { send(ch, RS_BIT); }
+
+  void createChar(uint8_t slot, const uint8_t charmap[8]) {
+    command((uint8_t)(0x40 | ((slot & 0x07) << 3)));
+    for (uint8_t i = 0; i < 8; ++i) writeChar(charmap[i]);
+  }
+
+  void loadCustomChars() {
+    // \x01: символ градуса °
+    static const uint8_t degGlyph[8]  = {0x06, 0x09, 0x09, 0x06, 0x00, 0x00, 0x00, 0x00};
+    // \x02: антенна BLE
+    static const uint8_t bleGlyph[8]  = {0x04, 0x15, 0x0E, 0x04, 0x04, 0x04, 0x0E, 0x00};
+    // \x03: колокольчик будильника
+    static const uint8_t bellGlyph[8] = {0x04, 0x0E, 0x0E, 0x0E, 0x1F, 0x00, 0x04, 0x00};
+    // \x04: стрелка курсора меню >
+    static const uint8_t arrGlyph[8]  = {0x08, 0x0C, 0x0E, 0x0F, 0x0E, 0x0C, 0x08, 0x00};
+
+    createChar(1, degGlyph);
+    createChar(2, bleGlyph);
+    createChar(3, bellGlyph);
+    createChar(4, arrGlyph);
+  }
+};
+
+// ============================================================================
+//  4. ДРАЙВЕР ДАТЧИКА AHT20 (I2C 0x38, НЕБЛОКИРУЮЩИЙ ОПРОС)
+// ============================================================================
+class Aht20Sensor {
+public:
+  static const uint8_t I2C_ADDR = 0x38;
+
+  bool begin() {
+    delay(40);
+    Wire.beginTransmission(I2C_ADDR);
+    if (Wire.endTransmission() != 0) {
+      _present = false;
+      return false;
+    }
+    _present = true;
+    uint8_t st = readStatus();
+    if ((st & 0x08) == 0) {
+      Wire.beginTransmission(I2C_ADDR);
+      Wire.write(0xBE);
+      Wire.write(0x08);
+      Wire.write(0x00);
+      Wire.endTransmission();
+      delay(10);
+    }
+    return true;
+  }
+
+  bool isPresent() const { return _present; }
+
+  bool trigger() {
+    if (!_present) return false;
+    Wire.beginTransmission(I2C_ADDR);
+    Wire.write(0xAC);
+    Wire.write(0x33);
+    Wire.write(0x00);
+    if (Wire.endTransmission() != 0) {
+      _valid = false;
+      return false;
+    }
+    _measuring = true;
+    _triggerMs = millis();
+    return true;
+  }
+
+  // Возвращает true, когда новое измерение завершено (через >= 85 мс после trigger)
+  bool poll(float& outTemp, float& outHum) {
+    if (!_measuring) return false;
+    if (millis() - _triggerMs < 85UL) return false;
+
+    uint8_t d[7] = {0};
+    uint8_t n = Wire.requestFrom((uint8_t)I2C_ADDR, (uint8_t)7);
+    if (n < 7) {
+      if (millis() - _triggerMs > 150UL) {
+        _measuring = false;
+        _valid = false;
+      }
+      return false;
+    }
+    for (uint8_t i = 0; i < 7; ++i) d[i] = Wire.read();
+
+    if (d[0] & 0x80) {  // датчик ещё занят
+      if (millis() - _triggerMs > 150UL) {
+        _measuring = false;
+        _valid = false;
+      }
+      return false;
+    }
+    _measuring = false;
+
+    if (calcCrc8(d, 6) != d[6]) {
+      _valid = false;
+      return false;
+    }
+
+    uint32_t rawH = ((uint32_t)d[1] << 12) | ((uint32_t)d[2] << 4) | ((uint32_t)(d[3] >> 4));
+    uint32_t rawT = (((uint32_t)(d[3] & 0x0F)) << 16) | ((uint32_t)d[4] << 8) | (uint32_t)d[5];
+
+    float hum  = (float)rawH * 100.0f / 1048576.0f;
+    float temp = (float)rawT * 200.0f / 1048576.0f - 50.0f;
+
+    if (hum < 0.0f) hum = 0.0f;
+    if (hum > 100.0f) hum = 100.0f;
+    if (temp < -40.0f || temp > 85.0f) {
+      _valid = false;
+      return false;
+    }
+
+    _temp = temp;
+    _hum  = hum;
+    _valid = true;
+    outTemp = _temp;
+    outHum  = _hum;
+    return true;
+  }
+
+  bool isMeasuring() const { return _measuring; }
+  bool isValid() const { return _valid; }
+
+private:
+  bool _present = false;
+  bool _measuring = false;
+  bool _valid = false;
+  uint32_t _triggerMs = 0;
+  float _temp = NAN;
+  float _hum  = NAN;
+
+  uint8_t readStatus() {
+    Wire.beginTransmission(I2C_ADDR);
+    Wire.write(0x71);
+    if (Wire.endTransmission() != 0) return 0;
+    if (Wire.requestFrom((uint8_t)I2C_ADDR, (uint8_t)1) < 1) return 0;
+    return Wire.read();
+  }
+};
+
+// ============================================================================
+//  5. ДРАЙВЕР БАРОМЕТРА BMP280 (I2C 0x76 ИЛИ 0x77)
+// ============================================================================
+class Bmp280Sensor {
+public:
+  bool begin() {
+    const uint8_t addrs[2] = {0x76, 0x77};
+    _addr = 0;
+    for (uint8_t a : addrs) {
+      uint8_t id = read8(a, 0xD0);
+      if (id == 0x58 || id == 0x60) {  // 0x58 = BMP280, 0x60 = BME280
+        _addr = a;
+        _chipId = id;
+        break;
+      }
+    }
+    if (_addr == 0) {
+      _present = false;
+      return false;
+    }
+
+    // Сброс и загрузка 24 байт калибровочных коэффициентов (0x88..0x9F)
+    write8(0xE0, 0xB6);
+    delay(10);
+
+    uint8_t cal[24] = {0};
+    if (!readBytes(0x88, cal, 24)) {
+      _present = false;
+      return false;
+    }
+    _digT1 = (uint16_t)(cal[0]  | (cal[1]  << 8));
+    _digT2 = (int16_t) (cal[2]  | (cal[3]  << 8));
+    _digT3 = (int16_t) (cal[4]  | (cal[5]  << 8));
+    _digP1 = (uint16_t)(cal[6]  | (cal[7]  << 8));
+    _digP2 = (int16_t) (cal[8]  | (cal[9]  << 8));
+    _digP3 = (int16_t) (cal[10] | (cal[11] << 8));
+    _digP4 = (int16_t) (cal[12] | (cal[13] << 8));
+    _digP5 = (int16_t) (cal[14] | (cal[15] << 8));
+    _digP6 = (int16_t) (cal[16] | (cal[17] << 8));
+    _digP7 = (int16_t) (cal[18] | (cal[19] << 8));
+    _digP8 = (int16_t) (cal[20] | (cal[21] << 8));
+    _digP9 = (int16_t) (cal[22] | (cal[23] << 8));
+
+    // t_sb = 1000 ms (101), IIR filter = 16 (100) -> 0xB0; osrs_t = x2 (010), osrs_p = x16 (101), normal (11) -> 0x57
+    write8(0xF5, 0xB0);
+    write8(0xF4, 0x57);
+    _present = true;
+    return true;
+  }
+
+  bool isPresent() const { return _present; }
+  uint8_t address() const { return _addr; }
+  uint8_t chipId() const { return _chipId; }
+
+  bool read(float& outTempC, float& outPressHpa, float& outPressMmHg) {
+    if (!_present) return false;
+    uint8_t d[6] = {0};
+    if (!readBytes(0xF7, d, 6)) {
+      _valid = false;
+      return false;
+    }
+
+    int32_t adcP = ((int32_t)d[0] << 12) | ((int32_t)d[1] << 4) | ((int32_t)d[2] >> 4);
+    int32_t adcT = ((int32_t)d[3] << 12) | ((int32_t)d[4] << 4) | ((int32_t)d[5] >> 4);
+    if (adcP == 0x80000 || adcT == 0x80000) {
+      _valid = false;
+      return false;
+    }
+
+    // Расчёт температуры (Bosch compensation)
+    int32_t var1 = ((((adcT >> 3) - ((int32_t)_digT1 << 1))) * ((int32_t)_digT2)) >> 11;
+    int32_t var2 = (((((adcT >> 4) - ((int32_t)_digT1)) * ((adcT >> 4) - ((int32_t)_digT1))) >> 12) *
+                    ((int32_t)_digT3)) >> 14;
+    int32_t tFine = var1 + var2;
+    float tempC = ((tFine * 5 + 128) >> 8) / 100.0f;
+
+    // Расчёт давления (64-битная формула Bosch)
+    int64_t pVar1 = ((int64_t)tFine) - 128000;
+    int64_t pVar2 = pVar1 * pVar1 * (int64_t)_digP6;
+    pVar2 = pVar2 + ((pVar1 * (int64_t)_digP5) << 17);
+    pVar2 = pVar2 + (((int64_t)_digP4) << 35);
+    pVar1 = ((pVar1 * pVar1 * (int64_t)_digP3) >> 8) + ((pVar1 * (int64_t)_digP2) << 12);
+    pVar1 = (((((int64_t)1) << 47) + pVar1) * ((int64_t)_digP1)) >> 33;
+    if (pVar1 == 0) {
+      _valid = false;
+      return false;
+    }
+
+    int64_t p = 1048576 - adcP;
+    p = (((p << 31) - pVar2) * 3125) / pVar1;
+    pVar1 = (((int64_t)_digP9) * (p >> 13) * (p >> 13)) >> 25;
+    pVar2 = (((int64_t)_digP8) * p) >> 19;
+    p = ((p + pVar1 + pVar2) >> 8) + (((int64_t)_digP7) << 4);
+
+    float pa = (float)p / 256.0f;
+    float hpa = pa / 100.0f;
+    float mmhg = pa * 0.00750062f;
+
+    if (hpa < 300.0f || hpa > 1100.0f) {
+      _valid = false;
+      return false;
+    }
+
+    _valid = true;
+    outTempC = tempC;
+    outPressHpa = hpa;
+    outPressMmHg = mmhg;
+    return true;
+  }
+
+  bool isValid() const { return _valid; }
+
+private:
+  uint8_t _addr = 0;
+  uint8_t _chipId = 0;
+  bool _present = false;
+  bool _valid = false;
+
+  uint16_t _digT1 = 0;
+  int16_t  _digT2 = 0, _digT3 = 0;
+  uint16_t _digP1 = 0;
+  int16_t  _digP2 = 0, _digP3 = 0, _digP4 = 0, _digP5 = 0;
+  int16_t  _digP6 = 0, _digP7 = 0, _digP8 = 0, _digP9 = 0;
+
+  uint8_t read8(uint8_t addr, uint8_t reg) {
+    Wire.beginTransmission(addr);
+    Wire.write(reg);
+    if (Wire.endTransmission() != 0) return 0;
+    if (Wire.requestFrom(addr, (uint8_t)1) < 1) return 0;
+    return Wire.read();
+  }
+
+  void write8(uint8_t reg, uint8_t val) {
+    Wire.beginTransmission(_addr);
+    Wire.write(reg);
+    Wire.write(val);
+    Wire.endTransmission();
+  }
+
+  bool readBytes(uint8_t reg, uint8_t* buf, size_t len) {
+    Wire.beginTransmission(_addr);
+    Wire.write(reg);
+    if (Wire.endTransmission() != 0) return false;
+    if (Wire.requestFrom(_addr, (uint8_t)len) < len) return false;
+    for (size_t i = 0; i < len; ++i) buf[i] = Wire.read();
+    return true;
+  }
+};
+
+// ============================================================================
+//  6. ДРАЙВЕР ЧАСОВ РЕАЛЬНОГО ВРЕМЕНИ DS1302 (GPIO16=RST, GPIO17=DAT, GPIO19=CLK)
+// ============================================================================
+struct DateTime {
+  uint8_t sec;
+  uint8_t min;
+  uint8_t hour;
+  uint8_t day;
+  uint8_t month;
+  uint16_t year;
+};
+
+class Ds1302Rtc {
+public:
+  void begin(uint8_t pinRst, uint8_t pinDat, uint8_t pinClk) {
+    _rst = pinRst;
+    _dat = pinDat;
+    _clk = pinClk;
+    pinMode(_rst, OUTPUT);
+    pinMode(_clk, OUTPUT);
+    pinMode(_dat, INPUT);
+    digitalWrite(_rst, LOW);
+    digitalWrite(_clk, LOW);
+
+    // Снять защиту от записи и гарантированно ОТКЛЮЧИТЬ trickle-заряд неперезаряжаемой CR2032
+    writeReg(0x8E, 0x00);
+    writeReg(0x90, 0x00);
+
+    DateTime dt{};
+    if (!readTime(dt) || dt.year < 2024 || dt.year > 2099 || dt.month < 1 || dt.month > 12 || dt.day < 1 || dt.day > 31) {
+      DateTime defDt = {0, 0, 12, 11, 11, 2026};
+      writeTime(defDt);
+    }
+  }
+
+  bool readTime(DateTime& dt) {
+    uint8_t raw[7] = {0};
+    // Burst Read 7 байт
+    digitalWrite(_rst, HIGH);
+    delayMicroseconds(4);
+    writeByte(0xBF, true);  // освобождаем DAT перед 8-м спадом CLK
+    for (uint8_t i = 0; i < 7; ++i) {
+      raw[i] = readByte();
+    }
+    digitalWrite(_rst, LOW);
+    delayMicroseconds(4);
+
+    if (raw[0] & 0x80) return false;  // флаг CH (Clock Halt) = часы остановлены
+
+    dt.sec   = bcdToDec((uint8_t)(raw[0] & 0x7F));
+    dt.min   = bcdToDec((uint8_t)(raw[1] & 0x7F));
+    dt.hour  = bcdToDec((uint8_t)(raw[2] & 0x3F));
+    dt.day   = bcdToDec((uint8_t)(raw[3] & 0x3F));
+    dt.month = bcdToDec((uint8_t)(raw[4] & 0x1F));
+    dt.year  = (uint16_t)(2000 + bcdToDec(raw[6]));
+
+    if (dt.sec > 59 || dt.min > 59 || dt.hour > 23 || dt.day < 1 || dt.day > 31 || dt.month < 1 || dt.month > 12) {
+      return false;
+    }
+    return true;
+  }
+
+  void writeTime(const DateTime& dt) {
+    writeReg(0x8E, 0x00);  // WP OFF
+    writeReg(0x90, 0x00);  // Trickle charger OFF (CR2032!)
+
+    digitalWrite(_rst, HIGH);
+    delayMicroseconds(4);
+    writeByte(0xBE);  // Burst Write
+    writeByte((uint8_t)(decToBcd(dt.sec) & 0x7F));  // CH = 0
+    writeByte(decToBcd(dt.min));
+    writeByte(decToBcd(dt.hour));
+    writeByte(decToBcd(dt.day));
+    writeByte(decToBcd(dt.month));
+    writeByte(0x01);  // Day of week
+    writeByte(decToBcd((uint8_t)(dt.year % 100)));
+    writeByte(0x00);  // Write Protect OFF
+    digitalWrite(_rst, LOW);
+    delayMicroseconds(4);
+  }
+
+private:
+  uint8_t _rst = 16, _dat = 17, _clk = 19;
+
+  static uint8_t bcdToDec(uint8_t v) { return (uint8_t)((v >> 4) * 10 + (v & 0x0F)); }
+  static uint8_t decToBcd(uint8_t v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
+
+  void writeByte(uint8_t val, bool releaseAfter = false) {
+    pinMode(_dat, OUTPUT);
+    for (uint8_t i = 0; i < 8; ++i) {
+      digitalWrite(_dat, (val & (1U << i)) ? HIGH : LOW);
+      delayMicroseconds(2);
+      digitalWrite(_clk, HIGH);
+      delayMicroseconds(2);
+      if (releaseAfter && i == 7) {
+        pinMode(_dat, INPUT);
+      }
+      digitalWrite(_clk, LOW);
+      delayMicroseconds(2);
+    }
+  }
+
+  uint8_t readByte() {
+    uint8_t val = 0;
+    pinMode(_dat, INPUT);
+    for (uint8_t i = 0; i < 8; ++i) {
+      delayMicroseconds(1);
+      if (digitalRead(_dat) == HIGH) val |= (uint8_t)(1U << i);
+      digitalWrite(_clk, HIGH);
+      delayMicroseconds(2);
+      digitalWrite(_clk, LOW);
+      delayMicroseconds(2);
+    }
+    return val;
+  }
+
+  void writeReg(uint8_t cmd, uint8_t data) {
+    digitalWrite(_rst, HIGH);
+    delayMicroseconds(4);
+    writeByte(cmd);
+    writeByte(data);
+    digitalWrite(_rst, LOW);
+    delayMicroseconds(4);
+  }
+};
+
+// ============================================================================
+//  7. СТРУКТУРЫ ДАННЫХ, НАСТРОЙКИ И СТАТИСТИКА (NVS)
+// ============================================================================
+struct Settings {
+  bool    backlightOn;
+  bool    keyBeep;
+  bool    alarmEnabled;
+  uint8_t alarmHour;
+  uint8_t alarmMin;
+  bool    alertsEnabled;
+  int16_t inTempMinC;
+  int16_t inTempMaxC;
+  int16_t outTempMinC;
+  int16_t outTempMaxC;
+  uint8_t inHumMaxPct;
+};
+
+struct Stats {
+  float minInT, maxInT;
+  float minInH, maxInH;
+  float minPressMmHg, maxPressMmHg;
+  float minOutT, maxOutT;
+  float minOutH, maxOutH;
+  bool  hasIn;
+  bool  hasPress;
+  bool  hasOut;
+};
+
+struct OutdoorData {
+  bool     hasPacket;
+  bool     sensorError;
+  bool     manualSync;
+  uint8_t  seq;
+  float    tempC;
+  float    humPct;
+  int      rssi;
+  uint32_t lastRxMs;
+  bool     newEvent;
+};
+
+enum ScreenState : uint8_t {
+  SCR_MAIN = 0,
+  SCR_MENU,
+  SCR_EDIT_TIME,
+  SCR_EDIT_ALARM,
+  SCR_EDIT_LIMITS,
+  SCR_VIEW_STATS,
+  SCR_DIAGNOSTICS
+};
+
+// ============================================================================
+//  8. ГЛОБАЛЬНЫЕ ОБЪЕКТЫ И СОСТОЯНИЕ СИСТЕМЫ
+// ============================================================================
+Lcd2004I2C   lcd;
+Aht20Sensor  aht20;
+Bmp280Sensor bmp280;
+Ds1302Rtc    rtc;
+Preferences  prefs;
+
+Settings cfg{};
+Stats    stats{};
+OutdoorData bleOut{};
+portMUX_TYPE bleMux = portMUX_INITIALIZER_UNLOCKED;
+
+BLEScan* pBLEScan = nullptr;
+volatile bool bleScanDone = true;
+
+// Текущие комнатные измерения и время
+DateTime nowDt = {0, 0, 12, 11, 11, 2026};
+bool  rtcValid   = false;
+float inTempC    = NAN;
+float inHumPct   = NAN;
+float inPressHpa = NAN;
+float inPressMm  = NAN;
+
+// Состояние интерфейса
+ScreenState screen = SCR_MAIN;
+uint8_t mainPage   = 0;
+uint8_t menuIdx    = 0;
+uint8_t editField  = 0;
+uint8_t statsPage  = 0;
+uint8_t diagPage   = 0;
+DateTime editDt{};
+
+// Будильник и предупреждения
+bool     alarmActive         = false;
+bool     alarmMutedThisMin   = false;
+uint8_t  lastAlarmCheckMin   = 255;
+bool     buzzerToneActive    = false;
+
+// Диагностика и индикация
+bool     diagTestRunning     = false;
+uint32_t diagTestStartMs     = 0;
+uint32_t blueLedPulseUntilMs = 0;
+uint32_t lastSensorStartMs   = 0;
+uint32_t lastStatsSaveMs     = 0;
+bool     statsDirty          = false;
+
+// ============================================================================
+//  9. BLE-СКАНИРОВАНИЕ (РАСШИФРОВКА ПАКЕТА ОТ УЛИЧНОГО БЛОКА)
+// ============================================================================
+static void parseOutdoorPacket(const uint8_t* data, size_t len, int rssi) {
+  // Ожидаемый формат: 12 байт [FF FF 'W' 'S' ver seq t_lo t_hi h_lo h_hi flags crc8]
+  if (len < 12) return;
+  if (data[0] != 0xFF || data[1] != 0xFF) return;
+  if (data[2] != 'W' || data[3] != 'S' || data[4] != 0x01) return;
+  if (calcCrc8(&data[2], 9) != data[11]) return;
+
+  uint8_t seq = data[5];
+  int16_t  tRaw = (int16_t)((uint16_t)data[6] | ((uint16_t)data[7] << 8));
+  uint16_t hRaw = (uint16_t)data[8] | ((uint16_t)data[9] << 8);
+  uint8_t  flags = data[10];
+
+  bool sErr = (flags & 0x01) || (tRaw == INT16_MIN) || (hRaw == 0xFFFF);
+  float tC = sErr ? NAN : ((float)tRaw / 100.0f);
+  float hP = sErr ? NAN : ((float)hRaw / 10.0f);
+
+  uint32_t nowMs = millis();
+  portENTER_CRITICAL(&bleMux);
+  bool sameCycle = bleOut.hasPacket && (bleOut.seq == seq) && ((nowMs - bleOut.lastRxMs) < 10000UL);
+  bleOut.hasPacket   = true;
+  bleOut.sensorError = sErr;
+  bleOut.manualSync  = (flags & 0x02) != 0;
+  bleOut.seq         = seq;
+  if (!sErr) {
+    bleOut.tempC  = tC;
+    bleOut.humPct = hP;
+  }
+  bleOut.rssi     = rssi;
+  bleOut.lastRxMs = nowMs;
+  if (!sameCycle) bleOut.newEvent = true;
+  portEXIT_CRITICAL(&bleMux);
+}
+
+class MeteoBleCallbacks : public BLEAdvertisedDeviceCallbacks {
+  void onResult(BLEAdvertisedDevice dev) override {
+    if (!dev.haveManufacturerData()) return;
+    size_t len = 0;
+    const uint8_t* bytes = mfgBytes(dev.getManufacturerData(), len);
+    if (len >= 12) {
+      parseOutdoorPacket(bytes, len, dev.getRSSI());
+    }
+  }
+};
+static MeteoBleCallbacks bleAdvCallbacks;
+
+static void onBleScanComplete(BLEScanResults /*results*/) {
+  bleScanDone = true;
+}
+
+// ============================================================================
+//  10. РАБОТА С ЭНЕРГОНЕЗАВИСИМОЙ ПАМЯТЬЮ (NVS / PREFERENCES)
+// ============================================================================
+static void resetStatsData() {
+  stats.minInT = 999.0f;      stats.maxInT = -999.0f;
+  stats.minInH = 999.0f;      stats.maxInH = -999.0f;
+  stats.minPressMmHg = 9999;  stats.maxPressMmHg = 0;
+  stats.minOutT = 999.0f;     stats.maxOutT = -999.0f;
+  stats.minOutH = 999.0f;     stats.maxOutH = -999.0f;
+  stats.hasIn = false;
+  stats.hasPress = false;
+  stats.hasOut = false;
+}
+
+static void saveSettings() {
+  prefs.begin("meteo", false);
+  prefs.putBool("bl",     cfg.backlightOn);
+  prefs.putBool("beep",   cfg.keyBeep);
+  prefs.putBool("al_on",  cfg.alarmEnabled);
+  prefs.putUChar("al_h",  cfg.alarmHour);
+  prefs.putUChar("al_m",  cfg.alarmMin);
+  prefs.putBool("lim_on", cfg.alertsEnabled);
+  prefs.putShort("inTmin",  cfg.inTempMinC);
+  prefs.putShort("inTmax",  cfg.inTempMaxC);
+  prefs.putShort("outTmin", cfg.outTempMinC);
+  prefs.putShort("outTmax", cfg.outTempMaxC);
+  prefs.putUChar("inHmax",  cfg.inHumMaxPct);
+  prefs.end();
+}
+
+static void saveStats() {
+  prefs.begin("meteo", false);
+  prefs.putBytes("stats", &stats, sizeof(stats));
+  prefs.end();
+  statsDirty = false;
+  lastStatsSaveMs = millis();
+}
+
+static void loadNvs() {
+  prefs.begin("meteo", true);
+  cfg.backlightOn   = prefs.getBool("bl", true);
+  cfg.keyBeep       = prefs.getBool("beep", true);
+  cfg.alarmEnabled  = prefs.getBool("al_on", false);
+  cfg.alarmHour     = prefs.getUChar("al_h", 7);
+  cfg.alarmMin      = prefs.getUChar("al_m", 30);
+  cfg.alertsEnabled = prefs.getBool("lim_on", true);
+  cfg.inTempMinC    = prefs.getShort("inTmin", 16);
+  cfg.inTempMaxC    = prefs.getShort("inTmax", 28);
+  cfg.outTempMinC   = prefs.getShort("outTmin", -25);
+  cfg.outTempMaxC   = prefs.getShort("outTmax", 35);
+  cfg.inHumMaxPct   = prefs.getUChar("inHmax", 70);
+
+  resetStatsData();
+  if (prefs.getBytesLength("stats") == sizeof(stats)) {
+    prefs.getBytes("stats", &stats, sizeof(stats));
+  }
+  prefs.end();
+}
+
+// ============================================================================
+//  11. ОБРАБОТКА КНОПОК (С АНТИДРЕБЕЗГОМ И АВТОПОВТОРОМ ДЛЯ UP / DOWN)
+// ============================================================================
+enum ButtonId : uint8_t { BTN_NONE = 0, BTN_MENU, BTN_UP, BTN_DOWN, BTN_BACK };
+
+struct ButtonTracker {
+  uint8_t  pin;
+  ButtonId id;
+  bool     lastRaw;
+  bool     stableState;
+  uint32_t lastChangeMs;
+  uint32_t pressedSinceMs;
+  uint32_t lastRepeatMs;
+  bool     allowRepeat;
+};
+
+static ButtonTracker buttons[4] = {
+  {PIN_BTN_MENU, BTN_MENU, HIGH, HIGH, 0, 0, 0, false},
+  {PIN_BTN_UP,   BTN_UP,   HIGH, HIGH, 0, 0, 0, true},
+  {PIN_BTN_DOWN, BTN_DOWN, HIGH, HIGH, 0, 0, 0, true},
+  {PIN_BTN_BACK, BTN_BACK, HIGH, HIGH, 0, 0, 0, false}
+};
+
+static void beepShort(uint16_t freq = 2400, uint16_t durMs = 35) {
+  if (!cfg.keyBeep || alarmActive || diagTestRunning) return;
+  tone(PIN_BUZZER, freq, durMs);
+}
+
+static ButtonId pollButtons() {
+  uint32_t now = millis();
+  for (uint8_t i = 0; i < 4; ++i) {
+    ButtonTracker& b = buttons[i];
+    bool raw = digitalRead(b.pin);
+    if (raw != b.lastRaw) {
+      b.lastRaw = raw;
+      b.lastChangeMs = now;
+    }
+    if ((now - b.lastChangeMs) >= 35UL && raw != b.stableState) {
+      b.stableState = raw;
+      if (b.stableState == LOW) {
+        b.pressedSinceMs = now;
+        b.lastRepeatMs = now;
+        return b.id;
+      }
+    }
+    if (b.allowRepeat && b.stableState == LOW) {
+      if ((now - b.pressedSinceMs) >= 550UL && (now - b.lastRepeatMs) >= 160UL) {
+        b.lastRepeatMs = now;
+        return b.id;
+      }
+    }
+  }
+  return BTN_NONE;
+}
+
+// ============================================================================
+//  12. ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ СТАТУСА И СТАТИСТИКИ
+// ============================================================================
+static uint8_t daysInMonth(uint8_t m, uint16_t y) {
+  static const uint8_t dm[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))) return 29;
+  return dm[(m >= 1 && m <= 12) ? (m - 1) : 0];
+}
+
+static void updateIndoorStats() {
+  if (!isnan(inTempC) && !isnan(inHumPct)) {
+    if (!stats.hasIn || inTempC < stats.minInT) { stats.minInT = inTempC; statsDirty = true; }
+    if (!stats.hasIn || inTempC > stats.maxInT) { stats.maxInT = inTempC; statsDirty = true; }
+    if (!stats.hasIn || inHumPct < stats.minInH) { stats.minInH = inHumPct; statsDirty = true; }
+    if (!stats.hasIn || inHumPct > stats.maxInH) { stats.maxInH = inHumPct; statsDirty = true; }
+    stats.hasIn = true;
+  }
+  if (!isnan(inPressMm)) {
+    if (!stats.hasPress || inPressMm < stats.minPressMmHg) { stats.minPressMmHg = inPressMm; statsDirty = true; }
+    if (!stats.hasPress || inPressMm > stats.maxPressMmHg) { stats.maxPressMmHg = inPressMm; statsDirty = true; }
+    stats.hasPress = true;
+  }
+}
+
+static void updateOutdoorStats(float outT, float outH) {
+  if (isnan(outT) || isnan(outH)) return;
+  if (!stats.hasOut || outT < stats.minOutT) { stats.minOutT = outT; statsDirty = true; }
+  if (!stats.hasOut || outT > stats.maxOutT) { stats.maxOutT = outT; statsDirty = true; }
+  if (!stats.hasOut || outH < stats.minOutH) { stats.minOutH = outH; statsDirty = true; }
+  if (!stats.hasOut || outH > stats.maxOutH) { stats.maxOutH = outH; statsDirty = true; }
+  stats.hasOut = true;
+}
+
+static void checkWarnings(const OutdoorData& od, bool& outSensorWarn, bool& outBleTimeout, bool& outLimitWarn) {
+  outSensorWarn = !aht20.isPresent() || !aht20.isValid() || !bmp280.isPresent() || !bmp280.isValid() ||
+                  (od.hasPacket && od.sensorError);
+  outBleTimeout = !od.hasPacket ? (millis() > BLE_TIMEOUT_MS) : ((millis() - od.lastRxMs) > BLE_TIMEOUT_MS);
+
+  outLimitWarn = false;
+  if (cfg.alertsEnabled) {
+    if (!isnan(inTempC) && (inTempC < cfg.inTempMinC || inTempC > cfg.inTempMaxC)) outLimitWarn = true;
+    if (!isnan(inHumPct) && inHumPct > cfg.inHumMaxPct) outLimitWarn = true;
+    if (od.hasPacket && !od.sensorError && !outBleTimeout) {
+      if (od.tempC < cfg.outTempMinC || od.tempC > cfg.outTempMaxC) outLimitWarn = true;
+    }
+  }
+}
+
+// ============================================================================
+//  13. УПРАВЛЕНИЕ СВЕТОДИОДАМИ HL1–HL3 И ЗУММЕРОМ HA1
+// ============================================================================
+static void updateIndicatorsAndAlarm(const OutdoorData& od) {
+  uint32_t now = millis();
+
+  // Тестовая последовательность в меню "Диагностика"
+  if (diagTestRunning) {
+    uint32_t el = now - diagTestStartMs;
+    if (el < 350UL) {
+      digitalWrite(PIN_LED_GREEN, HIGH);
+      digitalWrite(PIN_LED_BLUE, LOW);
+      digitalWrite(PIN_LED_RED, LOW);
+      tone(PIN_BUZZER, 1800);
+      buzzerToneActive = true;
+    } else if (el < 700UL) {
+      digitalWrite(PIN_LED_GREEN, LOW);
+      digitalWrite(PIN_LED_BLUE, HIGH);
+      digitalWrite(PIN_LED_RED, LOW);
+      tone(PIN_BUZZER, 2200);
+      buzzerToneActive = true;
+    } else if (el < 1050UL) {
+      digitalWrite(PIN_LED_GREEN, LOW);
+      digitalWrite(PIN_LED_BLUE, LOW);
+      digitalWrite(PIN_LED_RED, HIGH);
+      tone(PIN_BUZZER, 2600);
+      buzzerToneActive = true;
+    } else {
+      digitalWrite(PIN_LED_GREEN, LOW);
+      digitalWrite(PIN_LED_BLUE, LOW);
+      digitalWrite(PIN_LED_RED, LOW);
+      if (buzzerToneActive) { noTone(PIN_BUZZER); buzzerToneActive = false; }
+      diagTestRunning = false;
+    }
+    return;
+  }
+
+  // Проверка срабатывания будильника
+  if (rtcValid && cfg.alarmEnabled) {
+    if (nowDt.min != lastAlarmCheckMin) {
+      lastAlarmCheckMin = nowDt.min;
+      alarmMutedThisMin = false;
+    }
+    if (!alarmActive && !alarmMutedThisMin &&
+        nowDt.hour == cfg.alarmHour && nowDt.min == cfg.alarmMin) {
+      alarmActive = true;
+    }
+  } else {
+    alarmActive = false;
+  }
+
+  // Звук будильника + мигание красного HL3
+  if (alarmActive) {
+    bool phase = ((now / 300UL) % 2) == 0;
+    digitalWrite(PIN_LED_RED, phase ? HIGH : LOW);
+    if (phase && !buzzerToneActive) {
+      tone(PIN_BUZZER, 2100);
+      buzzerToneActive = true;
+    } else if (!phase && buzzerToneActive) {
+      noTone(PIN_BUZZER);
+      buzzerToneActive = false;
+    }
+  } else {
+    if (buzzerToneActive) {
+      noTone(PIN_BUZZER);
+      buzzerToneActive = false;
+    }
+  }
+
+  // HL1 (зелёный): короткая вспышка раз в 2 с как индикатор нормальной работы
+  bool greenOn = (now % 2000UL) < 80UL;
+  digitalWrite(PIN_LED_GREEN, greenOn ? HIGH : LOW);
+
+  // HL2 (синий): импульс 250 мс при каждом новом BLE-пакете
+  digitalWrite(PIN_LED_BLUE, (now < blueLedPulseUntilMs) ? HIGH : LOW);
+
+  // HL3 (красный): ошибка датчиков / потеря BLE > 180 с / выход за пороги (если нет будильника)
+  if (!alarmActive) {
+    bool sWarn = false, bWarn = false, lWarn = false;
+    checkWarnings(od, sWarn, bWarn, lWarn);
+    if (sWarn || bWarn) {
+      digitalWrite(PIN_LED_RED, HIGH);
+    } else if (lWarn) {
+      digitalWrite(PIN_LED_RED, ((now / 500UL) % 2) == 0 ? HIGH : LOW);
+    } else {
+      digitalWrite(PIN_LED_RED, LOW);
+    }
+  }
+}
+
+// ============================================================================
+//  14. ОБРАБОТКА НАЖАТИЙ КНОПОК В ЭКРАНАХ И МЕНЮ
+// ============================================================================
+static void handleInput(ButtonId btn, const OutdoorData& od) {
+  if (btn == BTN_NONE) return;
+
+  // Если звучит будильник — SB4 (BACK) или любая кнопка отключает сигнал
+  if (alarmActive) {
+    alarmActive = false;
+    alarmMutedThisMin = true;
+    if (buzzerToneActive) { noTone(PIN_BUZZER); buzzerToneActive = false; }
+    return;
+  }
+
+  beepShort();
+
+  switch (screen) {
+    case SCR_MAIN:
+      if (btn == BTN_MENU) {
+        screen = SCR_MENU;
+        menuIdx = 0;
+      } else if (btn == BTN_UP) {
+        cfg.backlightOn = !cfg.backlightOn;
+        lcd.setBacklight(cfg.backlightOn);
+        saveSettings();
+      } else if (btn == BTN_DOWN) {
+        mainPage = (uint8_t)((mainPage + 1) % 2);
+      }
+      break;
+
+    case SCR_MENU:
+      if (btn == BTN_UP) {
+        menuIdx = (menuIdx == 0) ? 5 : (uint8_t)(menuIdx - 1);
+      } else if (btn == BTN_DOWN) {
+        menuIdx = (uint8_t)((menuIdx + 1) % 6);
+      } else if (btn == BTN_BACK) {
+        screen = SCR_MAIN;
+      } else if (btn == BTN_MENU) {
+        editField = 0;
+        if (menuIdx == 0) {
+          editDt = nowDt;
+          screen = SCR_EDIT_TIME;
+        } else if (menuIdx == 1) {
+          screen = SCR_EDIT_ALARM;
+        } else if (menuIdx == 2) {
+          screen = SCR_EDIT_LIMITS;
+        } else if (menuIdx == 3) {
+          statsPage = 0;
+          screen = SCR_VIEW_STATS;
+        } else if (menuIdx == 4) {
+          diagPage = 0;
+          screen = SCR_DIAGNOSTICS;
+        } else if (menuIdx == 5) {
+          cfg.keyBeep = !cfg.keyBeep;
+          saveSettings();
+        }
+      }
+      break;
+
+    case SCR_EDIT_TIME:
+      if (btn == BTN_BACK) {
+        screen = SCR_MENU;
+      } else if (btn == BTN_MENU) {
+        if (editField < 4) {
+          editField++;
+        } else {
+          editDt.sec = 0;
+          rtc.writeTime(editDt);
+          nowDt = editDt;
+          rtcValid = true;
+          screen = SCR_MENU;
+        }
+      } else if (btn == BTN_UP || btn == BTN_DOWN) {
+        int dir = (btn == BTN_UP) ? 1 : -1;
+        if (editField == 0)      editDt.hour  = (uint8_t)((editDt.hour + 24 + dir) % 24);
+        else if (editField == 1) editDt.min   = (uint8_t)((editDt.min  + 60 + dir) % 60);
+        else if (editField == 2) {
+          uint8_t maxD = daysInMonth(editDt.month, editDt.year);
+          editDt.day = (uint8_t)(((editDt.day - 1 + maxD + dir) % maxD) + 1);
+        } else if (editField == 3) {
+          editDt.month = (uint8_t)(((editDt.month - 1 + 12 + dir) % 12) + 1);
+          uint8_t maxD = daysInMonth(editDt.month, editDt.year);
+          if (editDt.day > maxD) editDt.day = maxD;
+        } else if (editField == 4) {
+          int ny = (int)editDt.year + dir;
+          if (ny < 2024) ny = 2050;
+          if (ny > 2050) ny = 2024;
+          editDt.year = (uint16_t)ny;
+        }
+      }
+      break;
+
+    case SCR_EDIT_ALARM:
+      if (btn == BTN_BACK) {
+        saveSettings();
+        screen = SCR_MENU;
+      } else if (btn == BTN_MENU) {
+        if (editField < 2) {
+          editField++;
+        } else {
+          saveSettings();
+          screen = SCR_MENU;
+        }
+      } else if (btn == BTN_UP || btn == BTN_DOWN) {
+        int dir = (btn == BTN_UP) ? 1 : -1;
+        if (editField == 0)      cfg.alarmEnabled = !cfg.alarmEnabled;
+        else if (editField == 1) cfg.alarmHour = (uint8_t)((cfg.alarmHour + 24 + dir) % 24);
+        else if (editField == 2) cfg.alarmMin  = (uint8_t)((cfg.alarmMin  + 60 + dir) % 60);
+      }
+      break;
+
+    case SCR_EDIT_LIMITS:
+      if (btn == BTN_BACK) {
+        saveSettings();
+        screen = SCR_MENU;
+      } else if (btn == BTN_MENU) {
+        if (editField < 5) {
+          editField++;
+        } else {
+          saveSettings();
+          screen = SCR_MENU;
+        }
+      } else if (btn == BTN_UP || btn == BTN_DOWN) {
+        int dir = (btn == BTN_UP) ? 1 : -1;
+        if (editField == 0)      cfg.alertsEnabled = !cfg.alertsEnabled;
+        else if (editField == 1) cfg.inTempMinC  = (int16_t)constrain(cfg.inTempMinC  + dir, 0, cfg.inTempMaxC - 1);
+        else if (editField == 2) cfg.inTempMaxC  = (int16_t)constrain(cfg.inTempMaxC  + dir, cfg.inTempMinC + 1, 50);
+        else if (editField == 3) cfg.outTempMinC = (int16_t)constrain(cfg.outTempMinC + dir, -40, cfg.outTempMaxC - 1);
+        else if (editField == 4) cfg.outTempMaxC = (int16_t)constrain(cfg.outTempMaxC + dir, cfg.outTempMinC + 1, 60);
+        else if (editField == 5) cfg.inHumMaxPct = (uint8_t)constrain((int)cfg.inHumMaxPct + dir, 30, 95);
+      }
+      break;
+
+    case SCR_VIEW_STATS:
+      if (btn == BTN_BACK) {
+        screen = SCR_MENU;
+      } else if (btn == BTN_UP || btn == BTN_DOWN) {
+        statsPage = (uint8_t)((statsPage + 1) % 3);
+      } else if (btn == BTN_MENU) {
+        resetStatsData();
+        saveStats();
+        beepShort(3000, 80);
+      }
+      break;
+
+    case SCR_DIAGNOSTICS:
+      if (btn == BTN_BACK || btn == BTN_MENU) {
+        screen = SCR_MENU;
+      } else if (btn == BTN_UP) {
+        if (!diagTestRunning) {
+          diagTestRunning = true;
+          diagTestStartMs = millis();
+          lcd.fillTestPattern();
+        }
+      } else if (btn == BTN_DOWN) {
+        (void)od;
+        diagPage = (uint8_t)((diagPage + 1) % 2);
+      }
+      break;
+  }
+}
+
+// ============================================================================
+//  15. ОТРИСОВКА ЭКРАНОВ НА ДИСПЛЕЕ LCD 2004
+// ============================================================================
+static void fmtSignedTemp(char* out, size_t sz, float t) {
+  if (isnan(t)) {
+    snprintf(out, sz, " --.-");
+  } else {
+    snprintf(out, sz, "%+5.1f", (double)t);
+  }
+}
+
+static void renderMainScreen(const OutdoorData& od) {
+  char r0[21], r1[21], r2[21], r3[21];
+  bool sWarn = false, bWarn = false, lWarn = false;
+  checkWarnings(od, sWarn, bWarn, lWarn);
+
+  // Строка 0: Время, дата и значок будильника / тревоги
+  char icon = alarmActive ? '!' : (cfg.alarmEnabled ? '\x03' : ' ');
+  if (rtcValid) {
+    snprintf(r0, sizeof(r0), "%02u:%02u:%02u %02u.%02u.%02u  %c",
+             nowDt.hour, nowDt.min, nowDt.sec,
+             nowDt.day, nowDt.month, (unsigned)(nowDt.year % 100), icon);
+  } else {
+    snprintf(r0, sizeof(r0), "--:--:-- RTC ERR   %c", icon);
+  }
+
+  if (mainPage == 0) {
+    // Строка 1: Внутренняя температура, влажность, давление (мм рт. ст.)
+    char tInBuf[8];
+    fmtSignedTemp(tInBuf, sizeof(tInBuf), inTempC);
+    char hInBuf[5];
+    if (isnan(inHumPct)) snprintf(hInBuf, sizeof(hInBuf), "--%%");
+    else                 snprintf(hInBuf, sizeof(hInBuf), "%2.0f%%", (double)inHumPct);
+
+    char pBuf[7];
+    if (isnan(inPressMm)) snprintf(pBuf, sizeof(pBuf), " ---mm");
+    else                  snprintf(pBuf, sizeof(pBuf), "%4.0fmm", (double)inPressMm);
+
+    snprintf(r1, sizeof(r1), "IN:%s\x01C %s%s", tInBuf, hInBuf, pBuf);
+
+    // Строка 2: Наружная температура, влажность и статус BLE
+    char tOutBuf[8];
+    bool outValid = od.hasPacket && !od.sensorError && !bWarn;
+    fmtSignedTemp(tOutBuf, sizeof(tOutBuf), (od.hasPacket && !od.sensorError) ? od.tempC : NAN);
+    char hOutBuf[5];
+    if (!od.hasPacket || od.sensorError) snprintf(hOutBuf, sizeof(hOutBuf), "--%%");
+    else                                 snprintf(hOutBuf, sizeof(hOutBuf), "%2.0f%%", (double)od.humPct);
+
+    const char* bleTag = (!od.hasPacket) ? "WAIT" : (od.sensorError ? "ERR!" : (bWarn ? "OLD!" : " OK "));
+    (void)outValid;
+    snprintf(r2, sizeof(r2), "OUT:%s\x01C %s\x02%s", tOutBuf, hOutBuf, bleTag);
+
+    // Строка 3: Статус, давление в гПа и возраст последнего BLE-пакета
+    if (alarmActive) {
+      snprintf(r3, sizeof(r3), "ALARM! Press BACK   ");
+    } else if (sWarn) {
+      snprintf(r3, sizeof(r3), "WARN: SENSOR FAULT! ");
+    } else if (bWarn) {
+      snprintf(r3, sizeof(r3), "WARN: NO BLE >180s! ");
+    } else if (lWarn) {
+      snprintf(r3, sizeof(r3), "ALERT: LIMIT EXCEED!");
+    } else {
+      char hpaStr[8];
+      if (isnan(inPressHpa)) snprintf(hpaStr, sizeof(hpaStr), "----");
+      else                   snprintf(hpaStr, sizeof(hpaStr), "%4.0f", (double)inPressHpa);
+
+      if (od.hasPacket) {
+        uint32_t ageS = (millis() - od.lastRxMs) / 1000UL;
+        if (ageS > 999UL) ageS = 999UL;
+        snprintf(r3, sizeof(r3), "P:%shPa  BLE:%3lus", hpaStr, (unsigned long)ageS);
+      } else {
+        snprintf(r3, sizeof(r3), "P:%shPa  BLE: wait", hpaStr);
+      }
+    }
+  } else {
+    // Дополнительная страница (переключение кнопкой DOWN): комфорт, RSSI, границы
+    const char* comfort = "OK";
+    if (!isnan(inTempC) && !isnan(inHumPct)) {
+      if (inTempC < 18.0f) comfort = "COLD";
+      else if (inTempC > 26.0f) comfort = "HOT";
+      else if (inHumPct < 30.0f) comfort = "DRY";
+      else if (inHumPct > 65.0f) comfort = "WET";
+      else comfort = "COMFORT";
+    }
+    snprintf(r1, sizeof(r1), "Comfort: %-11s", comfort);
+    if (od.hasPacket) {
+      uint32_t ageS = (millis() - od.lastRxMs) / 1000UL;
+      snprintf(r2, sizeof(r2), "RSSI:%4ddBm #%3u", od.rssi, od.seq);
+      snprintf(r3, sizeof(r3), "Age:%4lus  [DN]=Main", (unsigned long)ageS);
+    } else {
+      snprintf(r2, sizeof(r2), "Outdoor: no signal  ");
+      snprintf(r3, sizeof(r3), "Scan BLE.. [DN]=Main");
+    }
+  }
+
+  lcd.printLine(0, r0);
+  lcd.printLine(1, r1);
+  lcd.printLine(2, r2);
+  lcd.printLine(3, r3);
+}
+
+static void renderMenuScreen() {
+  static const char* items[6] = {
+    "Set Time & Date",
+    "Alarm Settings",
+    "Alert Limits",
+    "Statistics Min/Max",
+    "Diagnostics",
+    "Key Sound"
+  };
+
+  lcd.printLine(0, "=== MAIN MENU ======");
+  uint8_t top = (menuIdx >= 3) ? (uint8_t)(menuIdx - 2) : 0;
+  for (uint8_t row = 1; row < 4; ++row) {
+    uint8_t idx = (uint8_t)(top + row - 1);
+    char line[21];
+    if (idx < 6) {
+      char mark = (idx == menuIdx) ? '\x04' : ' ';
+      if (idx == 5) {
+        snprintf(line, sizeof(line), "%cKey Sound: %s", mark, cfg.keyBeep ? "ON " : "OFF");
+      } else {
+        snprintf(line, sizeof(line), "%c%u.%s", mark, idx + 1, items[idx]);
+      }
+    } else {
+      line[0] = '\0';
+    }
+    lcd.printLine(row, line);
+  }
+}
+
+static void renderEditTimeScreen() {
+  static const char* fNames[5] = {"Hour", "Minute", "Day", "Month", "Year"};
+  char r1[21], r2[21];
+  snprintf(r1, sizeof(r1), "Time: %02u:%02u", editDt.hour, editDt.min);
+  snprintf(r2, sizeof(r2), "Date: %02u.%02u.%04u", editDt.day, editDt.month, editDt.year);
+  char r3[21];
+  snprintf(r3, sizeof(r3), "Edit:%-6s [OK=Next]", fNames[editField]);
+  lcd.printLine(0, "== SET TIME/DATE ===");
+  lcd.printLine(1, r1);
+  lcd.printLine(2, r2);
+  lcd.printLine(3, r3);
+}
+
+static void renderEditAlarmScreen() {
+  static const char* fNames[3] = {"Enable", "Hour", "Minute"};
+  char r1[21], r2[21], r3[21];
+  snprintf(r1, sizeof(r1), "Alarm: %s", cfg.alarmEnabled ? "ON " : "OFF");
+  snprintf(r2, sizeof(r2), "Time : %02u:%02u", cfg.alarmHour, cfg.alarmMin);
+  snprintf(r3, sizeof(r3), "Edit:%-6s [OK=Next]", fNames[editField]);
+  lcd.printLine(0, "== ALARM SETTINGS ==");
+  lcd.printLine(1, r1);
+  lcd.printLine(2, r2);
+  lcd.printLine(3, r3);
+}
+
+static void renderEditLimitsScreen() {
+  char r1[21], r2[21], r3[21];
+  if (editField <= 2) {
+    snprintf(r1, sizeof(r1), "%cAlerts: %s", (editField == 0) ? '\x04' : ' ', cfg.alertsEnabled ? "ON" : "OFF");
+    snprintf(r2, sizeof(r2), "%cInTmin:%+3d  %cMax:%+3d",
+             (editField == 1) ? '\x04' : ' ', cfg.inTempMinC,
+             (editField == 2) ? '\x04' : ' ', cfg.inTempMaxC);
+  } else {
+    snprintf(r1, sizeof(r1), "%cOutMin:%+3d  %cMax:%+3d",
+             (editField == 3) ? '\x04' : ' ', cfg.outTempMinC,
+             (editField == 4) ? '\x04' : ' ', cfg.outTempMaxC);
+    snprintf(r2, sizeof(r2), "%cInHumMax: %2u%%", (editField == 5) ? '\x04' : ' ', cfg.inHumMaxPct);
+  }
+  snprintf(r3, sizeof(r3), "[UP/DN]Val [MN]=Next");
+  lcd.printLine(0, "== ALERT LIMITS ====");
+  lcd.printLine(1, r1);
+  lcd.printLine(2, r2);
+  lcd.printLine(3, r3);
+}
+
+static void renderStatsScreen() {
+  char r1[21], r2[21];
+  if (statsPage == 0) {
+    lcd.printLine(0, "== STATS: INDOOR ===");
+    if (stats.hasIn) {
+      snprintf(r1, sizeof(r1), "T:%+5.1f..%+5.1f\x01C", (double)stats.minInT, (double)stats.maxInT);
+      snprintf(r2, sizeof(r2), "H:%4.0f ..%4.0f%%", (double)stats.minInH, (double)stats.maxInH);
+    } else {
+      snprintf(r1, sizeof(r1), "T: no data");
+      snprintf(r2, sizeof(r2), "H: no data");
+    }
+  } else if (statsPage == 1) {
+    lcd.printLine(0, "== STATS: OUTDOOR ==");
+    if (stats.hasOut) {
+      snprintf(r1, sizeof(r1), "T:%+5.1f..%+5.1f\x01C", (double)stats.minOutT, (double)stats.maxOutT);
+      snprintf(r2, sizeof(r2), "H:%4.0f ..%4.0f%%", (double)stats.minOutH, (double)stats.maxOutH);
+    } else {
+      snprintf(r1, sizeof(r1), "T: no data");
+      snprintf(r2, sizeof(r2), "H: no data");
+    }
+  } else {
+    lcd.printLine(0, "== STATS: PRESS ====");
+    if (stats.hasPress) {
+      snprintf(r1, sizeof(r1), "Min: %5.1f mmHg", (double)stats.minPressMmHg);
+      snprintf(r2, sizeof(r2), "Max: %5.1f mmHg", (double)stats.maxPressMmHg);
+    } else {
+      snprintf(r1, sizeof(r1), "P: no data");
+      r2[0] = '\0';
+    }
+  }
+  lcd.printLine(1, r1);
+  lcd.printLine(2, r2);
+  lcd.printLine(3, "[UP/DN]Pg  [MN]Reset");
+}
+
+static void renderDiagnosticsScreen(const OutdoorData& od) {
+  if (diagTestRunning) return;
+  char r1[21], r2[21], r3[21];
+  if (diagPage == 0) {
+    snprintf(r1, sizeof(r1), "AHT:%s BMP:0x%02X",
+             aht20.isPresent() ? (aht20.isValid() ? "OK " : "ERR") : "NO ",
+             bmp280.isPresent() ? bmp280.address() : 0);
+    snprintf(r2, sizeof(r2), "LCD:0x%02X  RTC:%s",
+             lcd.address(), rtcValid ? "OK " : "ERR");
+    snprintf(r3, sizeof(r3), "[UP]Test LED/Buz/LCD");
+  } else {
+    if (od.hasPacket) {
+      uint32_t ageS = (millis() - od.lastRxMs) / 1000UL;
+      snprintf(r1, sizeof(r1), "BLE:OK Seq:%u", od.seq);
+      snprintf(r2, sizeof(r2), "RSSI:%ddBm Age:%lus", od.rssi, (unsigned long)ageS);
+    } else {
+      snprintf(r1, sizeof(r1), "BLE: waiting...");
+      snprintf(r2, sizeof(r2), "No packets yet");
+    }
+    snprintf(r3, sizeof(r3), "[DN]Page [BK]Back");
+  }
+  lcd.printLine(0, "== DIAGNOSTICS =====");
+  lcd.printLine(1, r1);
+  lcd.printLine(2, r2);
+  lcd.printLine(3, r3);
+}
+
+// ============================================================================
+//  16. SETUP И ОСНОВНОЙ ЦИКЛ LOOP
+// ============================================================================
+void setup() {
+  Serial.begin(115200);
+  Serial.println(F("\n[METEO-IN] Starting Indoor Weather Station..."));
+
+  pinMode(PIN_LED_GREEN, OUTPUT);
+  pinMode(PIN_LED_BLUE,  OUTPUT);
+  pinMode(PIN_LED_RED,   OUTPUT);
+  pinMode(PIN_BUZZER,    OUTPUT);
+  digitalWrite(PIN_LED_GREEN, LOW);
+  digitalWrite(PIN_LED_BLUE,  LOW);
+  digitalWrite(PIN_LED_RED,   LOW);
+  digitalWrite(PIN_BUZZER,    LOW);
+
+  pinMode(PIN_BTN_MENU, INPUT_PULLUP);
+  pinMode(PIN_BTN_UP,   INPUT_PULLUP);
+  pinMode(PIN_BTN_DOWN, INPUT_PULLUP);
+  pinMode(PIN_BTN_BACK, INPUT_PULLUP);
+
+  loadNvs();
+
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+  Wire.setClock(100000);
+
+  if (lcd.begin()) {
+    lcd.setBacklight(cfg.backlightOn);
+    lcd.printLine(0, " ESP32 METEOSTATION ");
+    lcd.printLine(1, "   Indoor Module    ");
+    lcd.printLine(2, " Initializing...    ");
+    lcd.printLine(3, "                    ");
+    Serial.printf("[LCD] Found at 0x%02X\n", lcd.address());
+  } else {
+    Serial.println(F("[LCD] Not found at 0x27 or 0x3F!"));
+  }
+
+  bool okAht = aht20.begin();
+  bool okBmp = bmp280.begin();
+  rtc.begin(PIN_RTC_RST, PIN_RTC_DAT, PIN_RTC_CLK);
+  rtcValid = rtc.readTime(nowDt);
+
+  Serial.printf("[AHT20] %s\n", okAht ? "OK (0x38)" : "NOT FOUND");
+  Serial.printf("[BMP280] %s (0x%02X, id=0x%02X)\n", okBmp ? "OK" : "NOT FOUND", bmp280.address(), bmp280.chipId());
+  Serial.printf("[DS1302] %s\n", rtcValid ? "OK" : "CLOCK HALTED/ERROR");
+
+  // Первый опрос датчиков до запуска BLE
+  aht20.trigger();
+  delay(90);
+  aht20.poll(inTempC, inHumPct);
+  float bmpT = NAN;
+  bmp280.read(bmpT, inPressHpa, inPressMm);
+  if (isnan(inTempC) && !isnan(bmpT)) inTempC = bmpT;
+  updateIndoorStats();
+
+  // Инициализация BLE-сканера
+  BLEDevice::init("METEO-IN");
+  pBLEScan = BLEDevice::getScan();
+  pBLEScan->setAdvertisedDeviceCallbacks(&bleAdvCallbacks, true, true);
+  pBLEScan->setActiveScan(false);
+  pBLEScan->setInterval(100);
+  pBLEScan->setWindow(80);
+  bleScanDone = false;
+  pBLEScan->start(BLE_SCAN_TIME_S, onBleScanComplete, false);
+
+  if (cfg.keyBeep) {
+    tone(PIN_BUZZER, 2200, 60);
+  }
+  delay(400);
+  lcd.clear();
+  lastStatsSaveMs = millis();
+}
+
+void loop() {
+  uint32_t now = millis();
+
+  // 1. Неблокирующий перезапуск окна BLE-сканирования
+  if (bleScanDone && pBLEScan != nullptr) {
+    bleScanDone = false;
+    pBLEScan->clearResults();
+    pBLEScan->start(BLE_SCAN_TIME_S, onBleScanComplete, false);
+  }
+
+  // 2. Безопасное копирование последних уличных данных из BLE-потока
+  OutdoorData od{};
+  portENTER_CRITICAL(&bleMux);
+  bool gotNewBle = bleOut.newEvent;
+  bleOut.newEvent = false;
+  od = bleOut;
+  portEXIT_CRITICAL(&bleMux);
+
+  if (gotNewBle) {
+    blueLedPulseUntilMs = now + 250UL;
+    if (!od.sensorError) {
+      updateOutdoorStats(od.tempC, od.humPct);
+    }
+    Serial.printf("[BLE] seq=%u T=%.2fC H=%.1f%% RSSI=%d err=%d\n",
+                  od.seq, od.tempC, od.humPct, od.rssi, (int)od.sensorError);
+  }
+
+  // 3. Неблокирующий опрос AHT20, BMP280 и DS1302
+  if (aht20.isMeasuring()) {
+    float t = NAN, h = NAN;
+    if (aht20.poll(t, h)) {
+      inTempC  = t;
+      inHumPct = h;
+      float bmpT = NAN;
+      bmp280.read(bmpT, inPressHpa, inPressMm);
+      if (isnan(inTempC) && !isnan(bmpT)) inTempC = bmpT;
+      updateIndoorStats();
+    }
+  } else if ((now - lastSensorStartMs) >= SENSOR_PERIOD_MS) {
+    lastSensorStartMs = now;
+    if (!aht20.trigger()) {
+      float bmpT = NAN;
+      bmp280.read(bmpT, inPressHpa, inPressMm);
+      if (!isnan(bmpT)) inTempC = bmpT;
+      updateIndoorStats();
+    }
+  }
+
+  static uint32_t lastRtcReadMs = 0;
+  if ((now - lastRtcReadMs) >= 500UL) {
+    lastRtcReadMs = now;
+    rtcValid = rtc.readTime(nowDt);
+  }
+
+  // 4. Периодическое сохранение статистики в NVS
+  if (statsDirty && (now - lastStatsSaveMs) >= STATS_SAVE_INTERVAL_MS) {
+    saveStats();
+  }
+
+  // 5. Кнопки и индикаторы
+  ButtonId btn = pollButtons();
+  handleInput(btn, od);
+  updateIndicatorsAndAlarm(od);
+
+  // 6. Обновление дисплея (не чаще раз в 150 мс либо сразу после нажатия кнопки)
+  static uint32_t lastUiMs = 0;
+  if (btn != BTN_NONE || (now - lastUiMs) >= 150UL) {
+    lastUiMs = now;
+    switch (screen) {
+      case SCR_MAIN:        renderMainScreen(od); break;
+      case SCR_MENU:        renderMenuScreen(); break;
+      case SCR_EDIT_TIME:   renderEditTimeScreen(); break;
+      case SCR_EDIT_ALARM:  renderEditAlarmScreen(); break;
+      case SCR_EDIT_LIMITS: renderEditLimitsScreen(); break;
+      case SCR_VIEW_STATS:  renderStatsScreen(); break;
+      case SCR_DIAGNOSTICS: renderDiagnosticsScreen(od); break;
+    }
+  }
+}

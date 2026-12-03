@@ -57,6 +57,20 @@ RTC_DATA_ATTR static uint8_t  rtcSeq       = 0;
 RTC_DATA_ATTR static uint32_t rtcBootCount = 0;
 
 static portMUX_TYPE dhtMux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool advRawDone = false;
+static volatile int  advRawStatus = -1;
+static volatile bool advStartDone = false;
+static volatile int  advStartStatus = -1;
+
+static void onOutdoorGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param) {
+  if (event == ESP_GAP_BLE_ADV_DATA_RAW_SET_COMPLETE_EVT && param != nullptr) {
+    advRawStatus = (int)param->adv_data_raw_cmpl.status;
+    advRawDone = true;
+  } else if (event == ESP_GAP_BLE_ADV_START_COMPLETE_EVT && param != nullptr) {
+    advStartStatus = (int)param->adv_start_cmpl.status;
+    advStartDone = true;
+  }
+}
 
 // ============================================================================
 //  3. ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ: CRC-8
@@ -259,11 +273,17 @@ static void broadcastWeatherPacket(bool sensorOk, float tempC, float humPct, boo
   };
 
   BLEDevice::init("METEO-OUT");
+  BLEDevice::setCustomGapHandler(onOutdoorGapEvent);
   BLEDevice::setPower(ESP_PWR_LVL_P9);  // максимальная дальность (+9 дБм)
   delay(50);
 
+  advRawDone = false;
+  advRawStatus = -1;
   esp_err_t eCfg = esp_ble_gap_config_adv_data_raw(rawAdv, sizeof(rawAdv));
-  delay(60);  // даём Bluedroid применить сырой пакет до старта вещания
+  uint32_t tWait = millis();
+  while (!advRawDone && (millis() - tWait) < 500UL) {
+    delay(5);
+  }
 
   esp_ble_adv_params_t advParams;
   memset(&advParams, 0, sizeof(advParams));
@@ -275,13 +295,21 @@ static void broadcastWeatherPacket(bool sensorOk, float tempC, float humPct, boo
   advParams.channel_map       = ADV_CHNL_ALL;
   advParams.adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY;
 
+  advStartDone = false;
+  advStartStatus = -1;
   esp_err_t eStart = esp_ble_gap_start_advertising(&advParams);
-  Serial.printf("[BLE] raw_cfg=%d start=%d window=%lums\n",
-                (int)eCfg, (int)eStart, (unsigned long)BLE_ADV_WINDOW_MS);
+  tWait = millis();
+  while (!advStartDone && (millis() - tWait) < 500UL) {
+    delay(5);
+  }
+  Serial.printf("[BLE] raw_cfg=%d(cb=%d) start=%d(cb=%d) window=%lums\n",
+                (int)eCfg, advRawStatus, (int)eStart, advStartStatus,
+                (unsigned long)BLE_ADV_WINDOW_MS);
 
   delay(BLE_ADV_WINDOW_MS);
   esp_ble_gap_stop_advertising();
   delay(30);
+  BLEDevice::setCustomGapHandler(nullptr);
   BLEDevice::deinit(false);
 }
 

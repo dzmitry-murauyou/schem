@@ -73,7 +73,7 @@ static const uint8_t PIN_BTN_BACK  = 32;  // SB4
 // Тайминги и параметры
 static const uint32_t BLE_TIMEOUT_MS         = 180000UL;  // 180 с (согласно табл. 3.2 записки)
 static const uint32_t SENSOR_PERIOD_MS       = 2000UL;    // опрос AHT20/BMP280 каждые 2 с
-static const uint32_t BLE_SCAN_TIME_S        = 10;        // длительность окна сканирования BLE
+static const uint32_t BLE_SCAN_TIME_S        = 0;         // 0 = непрерывное сканирование BLE без пауз
 static const uint32_t STATS_SAVE_INTERVAL_MS = 600000UL;  // запись min/max статистики в NVS не чаще раз в 10 мин
 
 // ============================================================================
@@ -1592,13 +1592,19 @@ static void renderDiagnosticsScreen(const OutdoorData& od) {
              lcd.address(), rtcValid ? "OK " : "ERR");
     snprintf(r3, sizeof(r3), "[UP]Test LED/Buz/LCD");
   } else {
+    uint32_t anyCnt = 0;
+    portENTER_CRITICAL(&bleMux);
+    anyCnt = bleAnyCount;
+    portEXIT_CRITICAL(&bleMux);
     if (od.hasPacket) {
       uint32_t ageS = (millis() - od.lastRxMs) / 1000UL;
-      snprintf(r1, sizeof(r1), "BLE:OK Seq:%u", od.seq);
-      snprintf(r2, sizeof(r2), "RSSI:%ddBm Age:%lus", od.rssi, (unsigned long)ageS);
+      snprintf(r1, sizeof(r1), "BLE:OK #%u %ddBm", od.seq, od.rssi);
+      snprintf(r2, sizeof(r2), "Age:%lus Any:%lu", (unsigned long)ageS, (unsigned long)anyCnt);
     } else {
-      snprintf(r1, sizeof(r1), "BLE: waiting...");
-      snprintf(r2, sizeof(r2), "No packets yet");
+      snprintf(r1, sizeof(r1), "BLE:wait Any:%lu", (unsigned long)anyCnt);
+      snprintf(r2, sizeof(r2), "BTN:%d%d%d%d",
+               digitalRead(PIN_BTN_MENU), digitalRead(PIN_BTN_UP),
+               digitalRead(PIN_BTN_DOWN), digitalRead(PIN_BTN_BACK));
     }
     snprintf(r3, sizeof(r3), "[DN]Page [BK]Back");
   }
@@ -1773,10 +1779,10 @@ void setup() {
   pBLEScan->setAdvertisedDeviceCallbacks(&bleAdvCallbacks, true, true);
   pBLEScan->setActiveScan(false);
   pBLEScan->setInterval(100);
-  pBLEScan->setWindow(95);
+  pBLEScan->setWindow(100);
   bleScanDone = false;
-  pBLEScan->start(BLE_SCAN_TIME_S, onBleScanComplete, false);
-  Serial.println(F("[BLE] Scan started, entering loop."));
+  bool scanOk = pBLEScan->start(BLE_SCAN_TIME_S, onBleScanComplete, false);
+  Serial.printf("[BLE] Continuous scan started: ok=%d\n", (int)scanOk);
 
   // Повторная синхронизация LCD после пика потребления BLE-радиомодуля
   delay(100);

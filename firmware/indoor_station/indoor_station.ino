@@ -40,6 +40,7 @@
  */
 
 #include <Arduino.h>
+#include <esp_system.h>
 #include <Wire.h>
 #include <Preferences.h>
 #include <BLEDevice.h>
@@ -911,7 +912,9 @@ static ButtonId pollButtons() {
         return b.id;
       }
     }
-    if (b.allowRepeat && b.stableState == LOW) {
+    bool canRepeatHere = b.allowRepeat &&
+                         (screen == SCR_EDIT_TIME || screen == SCR_EDIT_ALARM || screen == SCR_EDIT_LIMITS);
+    if (canRepeatHere && b.stableState == LOW) {
       if ((now - b.pressedSinceMs) >= 550UL && (now - b.lastRepeatMs) >= 160UL) {
         b.lastRepeatMs = now;
         return b.id;
@@ -1482,16 +1485,22 @@ void setup() {
   pinMode(PIN_BTN_DOWN, INPUT_PULLUP);
   pinMode(PIN_BTN_BACK, INPUT_PULLUP);
 
+  Serial.printf("[BOOT] Reset reason=%d\n", (int)esp_reset_reason());
+  Serial.printf("[BTN] Boot states: MNU=%d UP=%d DN=%d BCK=%d (1=OK,0=PRESSED/SHORT)\n",
+                digitalRead(PIN_BTN_MENU), digitalRead(PIN_BTN_UP),
+                digitalRead(PIN_BTN_DOWN), digitalRead(PIN_BTN_BACK));
+
   loadNvs();
+  cfg.backlightOn = true;  // при включении подсветка всегда включена
 
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
   Wire.setClock(100000);
 
   if (lcd.begin()) {
-    lcd.setBacklight(cfg.backlightOn);
+    lcd.setBacklight(true);
     lcd.printLine(0, " ESP32 METEOSTATION ");
     lcd.printLine(1, "   Indoor Module    ");
-    lcd.printLine(2, " Initializing...    ");
+    lcd.printLine(2, " Init sensors...    ");
     lcd.printLine(3, "                    ");
     Serial.printf("[LCD] Found at 0x%02X\n", lcd.address());
   } else {
@@ -1516,6 +1525,9 @@ void setup() {
   if (isnan(inTempC) && !isnan(bmpT)) inTempC = bmpT;
   updateIndoorStats();
 
+  lcd.printLine(2, " Init BLE radio...  ");
+  Serial.println(F("[BLE] Initializing..."));
+
   // Инициализация BLE-сканера
   BLEDevice::init("METEO-IN");
   pBLEScan = BLEDevice::getScan();
@@ -1525,10 +1537,10 @@ void setup() {
   pBLEScan->setWindow(80);
   bleScanDone = false;
   pBLEScan->start(BLE_SCAN_TIME_S, onBleScanComplete, false);
+  Serial.println(F("[BLE] Scan started, entering loop."));
 
   digitalWrite(PIN_BUZZER, LOW);
-  delay(400);
-  lcd.clear();
+  delay(300);
   lastStatsSaveMs = millis();
 }
 

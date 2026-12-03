@@ -20,10 +20,10 @@
  *        * SB2 UP   = GPIO14
  *        * SB3 DOWN = GPIO13
  *        * SB4 BACK = GPIO32
- *    - Светодиоды (активный HIGH):
- *        * HL1 Зелёный (статус / сердцебиение) = GPIO25
- *        * HL2 Синий   (приём BLE-пакета)      = GPIO26
- *        * HL3 Красный (тревога / ошибка)      = GPIO33
+ *    - Светодиоды (активный HIGH, с учётом фактической распайки на плате):
+ *        * HL1 Красный (тревога / ошибка)      = GPIO25
+ *        * HL2 Зелёный (статус / сердцебиение) = GPIO26
+ *        * HL3 Синий   (приём BLE-пакета)      = GPIO33
  *    - Звук (пассивный пьезоизлучатель через 330 Ом на GND):
  *        * HA1 BUZZER = GPIO18
  *
@@ -60,9 +60,9 @@ static const uint8_t PIN_RTC_RST   = 16;
 static const uint8_t PIN_RTC_DAT   = 17;
 static const uint8_t PIN_RTC_CLK   = 19;
 
-static const uint8_t PIN_LED_GREEN = 25;  // HL1
-static const uint8_t PIN_LED_BLUE  = 26;  // HL2
-static const uint8_t PIN_LED_RED   = 33;  // HL3
+static const uint8_t PIN_LED_RED   = 25;  // HL1 (на плате физически красный)
+static const uint8_t PIN_LED_GREEN = 26;  // HL2 (на плате физически зелёный)
+static const uint8_t PIN_LED_BLUE  = 33;  // HL3 (на плате физически синий)
 static const uint8_t PIN_BUZZER    = 18;  // HA1
 
 static const uint8_t PIN_BTN_MENU  = 27;  // SB1
@@ -740,6 +740,7 @@ DateTime editDt{};
 bool     alarmActive         = false;
 bool     alarmMutedThisMin   = false;
 uint8_t  lastAlarmCheckMin   = 255;
+uint8_t  alarmToneStep       = 0;
 bool     buzzerToneActive    = false;
 uint32_t keyBeepUntilMs      = 0;
 
@@ -905,11 +906,14 @@ static void stopBuzzerHard() {
   digitalWrite(PIN_BUZZER, LOW);
 }
 
-static void beepShort(uint16_t freq = 2400, uint16_t durMs = 35) {
+static void beepShort(uint16_t freq = 1050, uint16_t durMs = 12) {
   if (!cfg.keyBeep || alarmActive || diagTestRunning) return;
-  tone(PIN_BUZZER, freq);
+  if (buzzerToneActive) {
+    stopBuzzerHard();
+  }
+  tone(PIN_BUZZER, freq, durMs);
   buzzerToneActive = true;
-  keyBeepUntilMs = millis() + durMs;
+  keyBeepUntilMs = millis() + durMs + 15UL;
 }
 
 static ButtonId pollButtons() {
@@ -998,37 +1002,61 @@ static void updateIndicatorsAndAlarm(const OutdoorData& od) {
   // Тестовая последовательность в меню "Диагностика"
   if (diagTestRunning) {
     uint32_t el = now - diagTestStartMs;
-    if (el < 350UL) {
+    if (el < 600UL) {
       if (diagTestPhase != 1) {
         diagTestPhase = 1;
+        stopBuzzerHard();
         digitalWrite(PIN_LED_GREEN, HIGH);
-        digitalWrite(PIN_LED_BLUE, LOW);
-        digitalWrite(PIN_LED_RED, LOW);
-        tone(PIN_BUZZER, 1800);
+        digitalWrite(PIN_LED_BLUE,  LOW);
+        digitalWrite(PIN_LED_RED,   LOW);
+        lcd.printLine(0, "== TEST MODE 1/4 ===");
+        lcd.printLine(1, " LED: GREEN (GPIO26)");
+        lcd.printLine(2, " Sound: 880 Hz      ");
+        lcd.printLine(3, " [BACK] = Stop test ");
+        tone(PIN_BUZZER, 880, 160);
         buzzerToneActive = true;
       }
-    } else if (el < 700UL) {
+    } else if (el < 1200UL) {
       if (diagTestPhase != 2) {
         diagTestPhase = 2;
+        stopBuzzerHard();
         digitalWrite(PIN_LED_GREEN, LOW);
-        digitalWrite(PIN_LED_BLUE, HIGH);
-        digitalWrite(PIN_LED_RED, LOW);
-        tone(PIN_BUZZER, 2200);
+        digitalWrite(PIN_LED_BLUE,  HIGH);
+        digitalWrite(PIN_LED_RED,   LOW);
+        lcd.printLine(0, "== TEST MODE 2/4 ===");
+        lcd.printLine(1, " LED: BLUE  (GPIO33)");
+        lcd.printLine(2, " Sound: 1175 Hz     ");
+        lcd.printLine(3, " [BACK] = Stop test ");
+        tone(PIN_BUZZER, 1175, 160);
         buzzerToneActive = true;
       }
-    } else if (el < 1050UL) {
+    } else if (el < 1800UL) {
       if (diagTestPhase != 3) {
         diagTestPhase = 3;
+        stopBuzzerHard();
         digitalWrite(PIN_LED_GREEN, LOW);
-        digitalWrite(PIN_LED_BLUE, LOW);
-        digitalWrite(PIN_LED_RED, HIGH);
-        tone(PIN_BUZZER, 2600);
+        digitalWrite(PIN_LED_BLUE,  LOW);
+        digitalWrite(PIN_LED_RED,   HIGH);
+        lcd.printLine(0, "== TEST MODE 3/4 ===");
+        lcd.printLine(1, " LED: RED   (GPIO25)");
+        lcd.printLine(2, " Sound: 1480 Hz     ");
+        lcd.printLine(3, " [BACK] = Stop test ");
+        tone(PIN_BUZZER, 1480, 160);
         buzzerToneActive = true;
+      }
+    } else if (el < 2400UL) {
+      if (diagTestPhase != 4) {
+        diagTestPhase = 4;
+        stopBuzzerHard();
+        digitalWrite(PIN_LED_GREEN, HIGH);
+        digitalWrite(PIN_LED_BLUE,  HIGH);
+        digitalWrite(PIN_LED_RED,   HIGH);
+        lcd.fillTestPattern();
       }
     } else {
       digitalWrite(PIN_LED_GREEN, LOW);
-      digitalWrite(PIN_LED_BLUE, LOW);
-      digitalWrite(PIN_LED_RED, LOW);
+      digitalWrite(PIN_LED_BLUE,  LOW);
+      digitalWrite(PIN_LED_RED,   LOW);
       stopBuzzerHard();
       diagTestPhase = 0;
       diagTestRunning = false;
@@ -1045,20 +1073,39 @@ static void updateIndicatorsAndAlarm(const OutdoorData& od) {
     if (!alarmActive && !alarmMutedThisMin &&
         nowDt.hour == cfg.alarmHour && nowDt.min == cfg.alarmMin) {
       alarmActive = true;
+      alarmToneStep = 0;
     }
   } else {
     alarmActive = false;
+    alarmToneStep = 0;
   }
 
-  // Звук будильника + мигание красного HL3
+  // Звук будильника (мягкий двойной тон) + мигание красного светодиода
   if (alarmActive) {
-    bool phase = ((now / 300UL) % 2) == 0;
-    digitalWrite(PIN_LED_RED, phase ? HIGH : LOW);
-    if (phase && !buzzerToneActive) {
-      tone(PIN_BUZZER, 2100);
-      buzzerToneActive = true;
-    } else if (!phase && buzzerToneActive) {
-      stopBuzzerHard();
+    uint32_t ph = now % 1000UL;
+    digitalWrite(PIN_LED_RED, (ph < 400UL) ? HIGH : LOW);
+    if (ph < 150UL) {
+      if (alarmToneStep != 1) {
+        alarmToneStep = 1;
+        tone(PIN_BUZZER, 1047);
+        buzzerToneActive = true;
+      }
+    } else if (ph < 250UL) {
+      if (alarmToneStep != 0) {
+        alarmToneStep = 0;
+        stopBuzzerHard();
+      }
+    } else if (ph < 400UL) {
+      if (alarmToneStep != 2) {
+        alarmToneStep = 2;
+        tone(PIN_BUZZER, 1319);
+        buzzerToneActive = true;
+      }
+    } else {
+      if (alarmToneStep != 0) {
+        alarmToneStep = 0;
+        stopBuzzerHard();
+      }
     }
   } else if (keyBeepUntilMs != 0) {
     if ((int32_t)(now - keyBeepUntilMs) >= 0) {
@@ -1071,14 +1118,14 @@ static void updateIndicatorsAndAlarm(const OutdoorData& od) {
     }
   }
 
-  // HL1 (зелёный): короткая вспышка раз в 2 с как индикатор нормальной работы
+  // Зелёный (GPIO26): короткая вспышка раз в 2 с как индикатор нормальной работы
   bool greenOn = (now % 2000UL) < 80UL;
   digitalWrite(PIN_LED_GREEN, greenOn ? HIGH : LOW);
 
-  // HL2 (синий): импульс 250 мс при каждом новом BLE-пакете
+  // Синий (GPIO33): импульс 250 мс при каждом новом BLE-пакете
   digitalWrite(PIN_LED_BLUE, (now < blueLedPulseUntilMs) ? HIGH : LOW);
 
-  // HL3 (красный): ошибка датчиков / потеря BLE > 180 с / выход за пороги (если нет будильника)
+  // Красный (GPIO25): ошибка датчиков / потеря BLE > 180 с / выход за пороги (если нет будильника)
   if (!alarmActive) {
     bool sWarn = false, bWarn = false, lWarn = false;
     checkWarnings(od, sWarn, bWarn, lWarn);
@@ -1101,12 +1148,16 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
   // Если звучит будильник — SB4 (BACK) или любая кнопка отключает сигнал
   if (alarmActive) {
     alarmActive = false;
+    alarmToneStep = 0;
     alarmMutedThisMin = true;
     stopBuzzerHard();
     return;
   }
 
-  beepShort();
+  if (!(screen == SCR_DIAGNOSTICS && btn == BTN_UP) &&
+      !(screen == SCR_VIEW_STATS && btn == BTN_MENU)) {
+    beepShort();
+  }
 
   switch (screen) {
     case SCR_MAIN:
@@ -1233,23 +1284,33 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
       } else if (btn == BTN_MENU) {
         resetStatsData();
         saveStats();
-        beepShort(3000, 80);
+        beepShort(1320, 30);
       }
       break;
 
     case SCR_DIAGNOSTICS:
       if (btn == BTN_BACK || btn == BTN_MENU) {
+        if (diagTestRunning) {
+          diagTestRunning = false;
+          diagTestPhase = 0;
+          stopBuzzerHard();
+          digitalWrite(PIN_LED_GREEN, LOW);
+          digitalWrite(PIN_LED_BLUE,  LOW);
+          digitalWrite(PIN_LED_RED,   LOW);
+        }
         screen = SCR_MENU;
       } else if (btn == BTN_UP) {
         if (!diagTestRunning) {
+          stopBuzzerHard();
           diagTestPhase = 0;
           diagTestRunning = true;
           diagTestStartMs = millis();
-          lcd.fillTestPattern();
         }
       } else if (btn == BTN_DOWN) {
         (void)od;
-        diagPage = (uint8_t)((diagPage + 1) % 2);
+        if (!diagTestRunning) {
+          diagPage = (uint8_t)((diagPage + 1) % 2);
+        }
       }
       break;
   }

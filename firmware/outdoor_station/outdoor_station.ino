@@ -73,24 +73,20 @@ static uint8_t calcCrc8(const uint8_t* data, size_t len) {
   return crc;
 }
 
-// Перегрузки под сигнатуры Core 2.x (std::string) и Core 3.x (String),
-// корректно передающие буфер с нулевыми байтами (например, при 0.00 °C).
-template <typename T>
-static auto setAdvManufacturerBytes(T& advData, const uint8_t* buf, size_t len, int)
-    -> decltype(advData.setManufacturerData(std::string()), void()) {
-  advData.setManufacturerData(std::string(reinterpret_cast<const char*>(buf), len));
-}
-
-template <typename T>
-static auto setAdvManufacturerBytes(T& advData, const uint8_t* buf, size_t len, long)
-    -> decltype(advData.setManufacturerData(String()), void()) {
+// Выбор перегрузки setManufacturerData для Core 2.x (std::string) и Core 3.x (String),
+// с сохранением нулевых байтов внутри бинарного пакета (например, при 0.00 °C).
+static void setAdvManufacturerBytes(BLEAdvertisementData& advData, const uint8_t* buf, size_t len) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
   advData.setManufacturerData(String(reinterpret_cast<const char*>(buf), (unsigned int)len));
+#else
+  advData.setManufacturerData(std::string(reinterpret_cast<const char*>(buf), len));
+#endif
 }
 
 // ============================================================================
 //  4. ВСТРОЕННЫЙ ДРАЙВЕР ДАТЧИКА DHT22 (AM2302)
 // ============================================================================
-static bool dhtWaitLevel(uint8_t pin, int level, uint32_t timeoutUs, uint32_t* elapsedUs = nullptr) {
+static bool dhtWaitLevel(uint8_t pin, int level, uint32_t timeoutUs, uint32_t* elapsedUs) {
   uint32_t start = micros();
   while (digitalRead(pin) != level) {
     if ((uint32_t)(micros() - start) > timeoutUs) {
@@ -121,10 +117,10 @@ static bool readDht22Once(uint8_t pin, float& outTempC, float& outHumPct) {
   pinMode(pin, INPUT_PULLUP);
 
   // Ждём короткого возврата в HIGH, затем ответ датчика: LOW ~80 мкс -> HIGH ~80 мкс
-  bool ok = dhtWaitLevel(pin, HIGH, 80) &&
-            dhtWaitLevel(pin, LOW,  120) &&
-            dhtWaitLevel(pin, HIGH, 150) &&
-            dhtWaitLevel(pin, LOW,  150);
+  bool ok = dhtWaitLevel(pin, HIGH, 80,  nullptr) &&
+            dhtWaitLevel(pin, LOW,  120, nullptr) &&
+            dhtWaitLevel(pin, HIGH, 150, nullptr) &&
+            dhtWaitLevel(pin, LOW,  150, nullptr);
 
   if (ok) {
     for (uint8_t i = 0; i < 40; ++i) {
@@ -244,7 +240,7 @@ static void broadcastWeatherPacket(bool sensorOk, float tempC, float humPct, boo
   BLEAdvertising* pAdv = BLEDevice::getAdvertising();
   BLEAdvertisementData advData;
   advData.setFlags(ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT);
-  setAdvManufacturerBytes(advData, pkt, 12, 0);
+  setAdvManufacturerBytes(advData, pkt, 12);
   advData.setName("METEO-OUT");
 
   pAdv->setAdvertisementType(ADV_TYPE_NONCONN_IND);

@@ -615,6 +615,8 @@ public:
     digitalWrite(_rst, LOW);
     delayMicroseconds(4);
 
+    _lastRaw0 = raw[0];
+    _lastRaw1 = raw[1];
     if (raw[0] & 0x80) return false;  // флаг CH (Clock Halt) = часы остановлены
 
     dt.sec   = bcdToDec((uint8_t)(raw[0] & 0x7F));
@@ -629,6 +631,9 @@ public:
     }
     return true;
   }
+
+  uint8_t lastRaw0() const { return _lastRaw0; }
+  uint8_t lastRaw1() const { return _lastRaw1; }
 
   void writeTime(const DateTime& dt) {
     writeReg(0x8E, 0x00);  // WP OFF
@@ -651,6 +656,7 @@ public:
 
 private:
   uint8_t _rst = 16, _dat = 17, _clk = 19;
+  uint8_t _lastRaw0 = 0, _lastRaw1 = 0;
 
   static uint8_t bcdToDec(uint8_t v) { return (uint8_t)((v >> 4) * 10 + (v & 0x0F)); }
   static uint8_t decToBcd(uint8_t v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
@@ -750,6 +756,11 @@ bool     btnStuckAtBoot[4]   = {false, false, false, false};
 uint32_t lastDiagPrintMs     = 0;
 bool     initialDiagPrinted  = false;
 uint32_t bleRxCount          = 0;
+uint8_t  i2cSdaBoot          = 1;
+uint8_t  i2cSclBoot          = 1;
+uint8_t  i2cSdaPost          = 1;
+uint8_t  i2cSclPost          = 1;
+char     i2cScanList[40]     = "none";
 
 // ============================================================================
 //  9. BLE-СКАНИРОВАНИЕ (РАСШИФРОВКА ПАКЕТА ОТ УЛИЧНОГО БЛОКА)
@@ -1481,14 +1492,70 @@ static void renderDiagnosticsScreen(const OutdoorData& od) {
   lcd.printLine(3, r3);
 }
 
+static void i2cRecoverAndScan() {
+  pinMode(PIN_I2C_SDA, INPUT_PULLUP);
+  pinMode(PIN_I2C_SCL, INPUT_PULLUP);
+  delayMicroseconds(50);
+  i2cSdaBoot = (uint8_t)digitalRead(PIN_I2C_SDA);
+  i2cSclBoot = (uint8_t)digitalRead(PIN_I2C_SCL);
+
+  // Если один из I2C-модулей завис и удерживает SDA в LOW, выдаём 9 тактов SCL + STOP
+  if (i2cSdaBoot == LOW && i2cSclBoot == HIGH) {
+    pinMode(PIN_I2C_SCL, OUTPUT);
+    for (uint8_t i = 0; i < 9; ++i) {
+      digitalWrite(PIN_I2C_SCL, LOW);
+      delayMicroseconds(10);
+      digitalWrite(PIN_I2C_SCL, HIGH);
+      delayMicroseconds(10);
+    }
+    pinMode(PIN_I2C_SDA, OUTPUT);
+    digitalWrite(PIN_I2C_SDA, LOW);
+    delayMicroseconds(10);
+    digitalWrite(PIN_I2C_SCL, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(PIN_I2C_SDA, HIGH);
+    delayMicroseconds(10);
+    pinMode(PIN_I2C_SDA, INPUT_PULLUP);
+    pinMode(PIN_I2C_SCL, INPUT_PULLUP);
+    delayMicroseconds(50);
+  }
+
+  i2cSdaPost = (uint8_t)digitalRead(PIN_I2C_SDA);
+  i2cSclPost = (uint8_t)digitalRead(PIN_I2C_SCL);
+
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+  Wire.setClock(100000);
+
+  if (i2cSdaPost == LOW || i2cSclPost == LOW) {
+    snprintf(i2cScanList, sizeof(i2cScanList), "BUS_LOW");
+    return;
+  }
+
+  size_t pos = 0;
+  for (uint8_t addr = 0x08; addr <= 0x77; ++addr) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) {
+      if (pos + 5 < sizeof(i2cScanList)) {
+        pos += (size_t)snprintf(i2cScanList + pos, sizeof(i2cScanList) - pos,
+                                "%s%02X", (pos > 0) ? "," : "", addr);
+      }
+    }
+  }
+  if (pos == 0) {
+    snprintf(i2cScanList, sizeof(i2cScanList), "none");
+  }
+}
+
 static void printDiagReport(uint32_t now, const OutdoorData& od) {
   (void)od;
-  Serial.printf("[DIAG] rst=%d LCD=0x%02X(bl=%d) AHT=%d(ok=%d) BMP=0x%02X(ok=%d) RTC=%d stuckBtn=%d%d%d%d\n",
+  Serial.printf("[DIAG] rst=%d I2C=%u,%u->%u,%u[%s] LCD=0x%02X(bl=%d) AHT=%d(ok=%d) BMP=0x%02X(ok=%d) RTC=%d(%02X,%02X) stuckBtn=%d%d%d%d\n",
                 bootResetReason,
+                (unsigned)i2cSdaBoot, (unsigned)i2cSclBoot,
+                (unsigned)i2cSdaPost, (unsigned)i2cSclPost, i2cScanList,
                 lcd.isPresent() ? lcd.address() : 0, (int)lcd.getBacklight(),
                 (int)aht20.isPresent(), (int)aht20.isValid(),
                 bmp280.isPresent() ? bmp280.address() : 0, (int)bmp280.isValid(),
-                (int)rtcValid,
+                (int)rtcValid, (unsigned)rtc.lastRaw0(), (unsigned)rtc.lastRaw1(),
                 (int)btnStuckAtBoot[0], (int)btnStuckAtBoot[1],
                 (int)btnStuckAtBoot[2], (int)btnStuckAtBoot[3]);
   Serial.printf("[STAT] up=%lus scr=%u BTN=%d%d%d%d T=%.1f H=%.0f P=%.0fmm BLE_rx=%lu buzz=%d\n",
@@ -1539,8 +1606,10 @@ void setup() {
   loadNvs();
   cfg.backlightOn = true;  // при включении подсветка всегда включена
 
-  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
-  Wire.setClock(100000);
+  i2cRecoverAndScan();
+  Serial.printf("[I2C] SDA,SCL=%u,%u->%u,%u scan=[%s]\n",
+                (unsigned)i2cSdaBoot, (unsigned)i2cSclBoot,
+                (unsigned)i2cSdaPost, (unsigned)i2cSclPost, i2cScanList);
 
   if (lcd.begin()) {
     lcd.setBacklight(true);

@@ -49,7 +49,7 @@ static const uint8_t  PIN_SYNC_BTN       = 33;   // GPIO33 (SB5 на GND + 10 к
 static const uint8_t  PIN_LED            = 25;   // GPIO25 (HL4 через 680 Ом на GND)
 
 static const uint32_t SLEEP_INTERVAL_S   = 60;   // период отправки данных в секундах (по проекту 60 с)
-static const uint32_t BLE_ADV_WINDOW_MS  = 450;  // длительность BLE-вещания за 1 цикл, мс
+static const uint32_t BLE_ADV_WINDOW_MS  = 800;  // длительность BLE-вещания за 1 цикл, мс
 
 // ============================================================================
 //  2. СОХРАНЯЕМЫЕ В RTC-ПАМЯТИ ДАННЫЕ (НЕ СТИРАЮТСЯ В DEEP SLEEP)
@@ -105,22 +105,40 @@ static bool readDht22Once(uint8_t pin, float& outTempC, float& outHumPct) {
   // Убедимся, что линия в покое (подтяжка к 3,3 В)
   pinMode(pin, INPUT_PULLUP);
   delayMicroseconds(50);
+  if (digitalRead(pin) == LOW) {
+    Serial.println(F("[DHT22] Line is LOW at idle (check wiring / 4.7k pullup to 3V3)!"));
+    return false;
+  }
 
   // Стартовый импульс: LOW >= 1 мс (делаем 2 мс для надёжности)
   pinMode(pin, OUTPUT);
   digitalWrite(pin, LOW);
   delay(2);
 
+  // Отпускаем линию до входа в критическую секцию (без вызова pinMode внутри critical)
+  pinMode(pin, INPUT_PULLUP);
   portENTER_CRITICAL(&dhtMux);
 
-  // Отпускаем линию, внешняя подтяжка 4,7 кОм (и внутренняя) поднимает её к 3,3 В
-  pinMode(pin, INPUT_PULLUP);
+  uint8_t failStage = 0;
+  uint8_t failBit   = 0;
+  bool ok = true;
 
-  // Ждём короткого возврата в HIGH, затем ответ датчика: LOW ~80 мкс -> HIGH ~80 мкс
-  bool ok = dhtWaitLevel(pin, HIGH, 80,  nullptr) &&
-            dhtWaitLevel(pin, LOW,  120, nullptr) &&
-            dhtWaitLevel(pin, HIGH, 150, nullptr) &&
-            dhtWaitLevel(pin, LOW,  150, nullptr);
+  // Если датчик ещё не опустил линию после старта — ждём перехода в LOW (до 120 мкс).
+  // Если к моменту входа в critical датчик уже держит ответный LOW — сразу ждём HIGH (~80 мкс).
+  if (digitalRead(pin) == HIGH) {
+    if (!dhtWaitLevel(pin, LOW, 120, nullptr)) {
+      ok = false;
+      failStage = 1;
+    }
+  }
+  if (ok && !dhtWaitLevel(pin, HIGH, 150, nullptr)) {
+    ok = false;
+    failStage = 2;
+  }
+  if (ok && !dhtWaitLevel(pin, LOW, 150, nullptr)) {
+    ok = false;
+    failStage = 3;
+  }
 
   if (ok) {
     for (uint8_t i = 0; i < 40; ++i) {
@@ -128,6 +146,8 @@ static bool readDht22Once(uint8_t pin, float& outTempC, float& outHumPct) {
       if (!dhtWaitLevel(pin, HIGH, 120, &tLow) ||
           !dhtWaitLevel(pin, LOW,  150, &tHigh)) {
         ok = false;
+        failStage = 4;
+        failBit = i;
         break;
       }
       (void)tLow;
@@ -142,6 +162,7 @@ static bool readDht22Once(uint8_t pin, float& outTempC, float& outHumPct) {
   portEXIT_CRITICAL(&dhtMux);
 
   if (!ok) {
+    Serial.printf("[DHT22] Timeout stage=%u bit=%u\n", (unsigned)failStage, (unsigned)failBit);
     return false;
   }
 
@@ -243,7 +264,7 @@ static void broadcastWeatherPacket(bool sensorOk, float tempC, float humPct, boo
   setAdvManufacturerBytes(advData, pkt, 12);
   advData.setName("METEO-OUT");
 
-  pAdv->setAdvertisementType(ADV_TYPE_NONCONN_IND);
+  pAdv->setAdvertisementType(ADV_TYPE_IND);  // 40-60 мс поддерживаются всеми ESP32 (BT 4.2/5.0)
   pAdv->setScanResponse(false);  // комнатный блок использует пассивный скан
   pAdv->setMinInterval(0x40);    // 40 мс
   pAdv->setMaxInterval(0x60);    // 60 мс

@@ -33,13 +33,12 @@
 
 #include <Arduino.h>
 #include <BLEDevice.h>
-#include <BLEUtils.h>
-#include <BLEAdvertising.h>
+#include <esp_gap_ble_api.h>
 #include <esp_sleep.h>
 #include <esp_bt.h>
 #include <driver/rtc_io.h>
 #include <math.h>
-#include <string>
+#include <string.h>
 
 // ============================================================================
 //  1. НАСТРОЙКИ ПИТАНИЯ, ИНТЕРВАЛА И ПИНОВ
@@ -49,7 +48,7 @@ static const uint8_t  PIN_SYNC_BTN       = 33;   // GPIO33 (SB5 на GND + 10 к
 static const uint8_t  PIN_LED            = 25;   // GPIO25 (HL4 через 680 Ом на GND)
 
 static const uint32_t SLEEP_INTERVAL_S   = 60;   // период отправки данных в секундах (по проекту 60 с)
-static const uint32_t BLE_ADV_WINDOW_MS  = 800;  // длительность BLE-вещания за 1 цикл, мс
+static const uint32_t BLE_ADV_WINDOW_MS  = 1000; // длительность BLE-вещания за 1 цикл, мс
 
 // ============================================================================
 //  2. СОХРАНЯЕМЫЕ В RTC-ПАМЯТИ ДАННЫЕ (НЕ СТИРАЮТСЯ В DEEP SLEEP)
@@ -60,7 +59,7 @@ RTC_DATA_ATTR static uint32_t rtcBootCount = 0;
 static portMUX_TYPE dhtMux = portMUX_INITIALIZER_UNLOCKED;
 
 // ============================================================================
-//  3. ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ: CRC-8 И BLE-СОВМЕСТИМОСТЬ CORE 2.x / 3.x
+//  3. ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ: CRC-8
 // ============================================================================
 static uint8_t calcCrc8(const uint8_t* data, size_t len) {
   uint8_t crc = 0xFF;
@@ -71,16 +70,6 @@ static uint8_t calcCrc8(const uint8_t* data, size_t len) {
     }
   }
   return crc;
-}
-
-// Выбор перегрузки setManufacturerData для Core 2.x (std::string) и Core 3.x (String),
-// с сохранением нулевых байтов внутри бинарного пакета (например, при 0.00 °C).
-static void setAdvManufacturerBytes(BLEAdvertisementData& advData, const uint8_t* buf, size_t len) {
-#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
-  advData.setManufacturerData(String(reinterpret_cast<const char*>(buf), (unsigned int)len));
-#else
-  advData.setManufacturerData(std::string(reinterpret_cast<const char*>(buf), len));
-#endif
 }
 
 // ============================================================================
@@ -254,27 +243,45 @@ static void broadcastWeatherPacket(bool sensorOk, float tempC, float humPct, boo
                 sensorOk ? (double)tempC : 0.0,
                 sensorOk ? (double)humPct : 0.0,
                 (unsigned)flags, (unsigned)pkt[11]);
+  Serial.printf("[BLE] pkt: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X\n",
+                pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5],
+                pkt[6], pkt[7], pkt[8], pkt[9], pkt[10], pkt[11]);
+
+  // Сырой 28-байтный ADV-пакет (без зависимости от String / std::string):
+  // [02 01 06] [0D FF <12 байт pkt>] [0A 09 "METEO-OUT"]
+  uint8_t rawAdv[28] = {
+    0x02, 0x01, 0x06,
+    0x0D, 0xFF,
+    pkt[0], pkt[1], pkt[2], pkt[3], pkt[4], pkt[5],
+    pkt[6], pkt[7], pkt[8], pkt[9], pkt[10], pkt[11],
+    0x0A, 0x09,
+    'M', 'E', 'T', 'E', 'O', '-', 'O', 'U', 'T'
+  };
 
   BLEDevice::init("METEO-OUT");
   BLEDevice::setPower(ESP_PWR_LVL_P9);  // максимальная дальность (+9 дБм)
+  delay(50);
 
-  BLEAdvertising* pAdv = BLEDevice::getAdvertising();
-  BLEAdvertisementData advData;
-  advData.setFlags(ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT);
-  setAdvManufacturerBytes(advData, pkt, 12);
-  advData.setName("METEO-OUT");
+  esp_err_t eCfg = esp_ble_gap_config_adv_data_raw(rawAdv, sizeof(rawAdv));
+  delay(60);  // даём Bluedroid применить сырой пакет до старта вещания
 
-  pAdv->setAdvertisementType(ADV_TYPE_IND);  // 40-60 мс поддерживаются всеми ESP32 (BT 4.2/5.0)
-  pAdv->setScanResponse(false);  // комнатный блок использует пассивный скан
-  pAdv->setMinInterval(0x40);    // 40 мс
-  pAdv->setMaxInterval(0x60);    // 60 мс
-  pAdv->setAdvertisementData(advData);
+  esp_ble_adv_params_t advParams;
+  memset(&advParams, 0, sizeof(advParams));
+  advParams.adv_int_min       = 0x0030;  // 30 мс
+  advParams.adv_int_max       = 0x0050;  // 50 мс
+  advParams.adv_type          = ADV_TYPE_IND;
+  advParams.own_addr_type     = BLE_ADDR_TYPE_PUBLIC;
+  advParams.peer_addr_type    = BLE_ADDR_TYPE_PUBLIC;
+  advParams.channel_map       = ADV_CHNL_ALL;
+  advParams.adv_filter_policy = ADV_FILTER_ALLOW_SCAN_ANY_CON_ANY;
 
-  delay(25);  // ждём применения advData стеком Bluedroid
-  BLEDevice::startAdvertising();
+  esp_err_t eStart = esp_ble_gap_start_advertising(&advParams);
+  Serial.printf("[BLE] raw_cfg=%d start=%d window=%lums\n",
+                (int)eCfg, (int)eStart, (unsigned long)BLE_ADV_WINDOW_MS);
+
   delay(BLE_ADV_WINDOW_MS);
-  BLEDevice::stopAdvertising();
-  delay(25);
+  esp_ble_gap_stop_advertising();
+  delay(30);
   BLEDevice::deinit(false);
 }
 

@@ -73,7 +73,7 @@ static const uint8_t PIN_BTN_BACK  = 32;  // SB4
 // Тайминги и параметры
 static const uint32_t BLE_TIMEOUT_MS         = 180000UL;  // 180 с (согласно табл. 3.2 записки)
 static const uint32_t SENSOR_PERIOD_MS       = 2000UL;    // опрос AHT20/BMP280 каждые 2 с
-static const uint32_t BLE_SCAN_TIME_S        = 4;         // длительность окна сканирования BLE
+static const uint32_t BLE_SCAN_TIME_S        = 10;        // длительность окна сканирования BLE
 static const uint32_t STATS_SAVE_INTERVAL_MS = 600000UL;  // запись min/max статистики в NVS не чаще раз в 10 мин
 
 // ============================================================================
@@ -757,6 +757,11 @@ bool     btnStuckAtBoot[4]   = {false, false, false, false};
 uint32_t lastDiagPrintMs     = 0;
 bool     initialDiagPrinted  = false;
 uint32_t bleRxCount          = 0;
+uint32_t bleAnyCount         = 0;
+bool     bleDbgPending       = false;
+uint8_t  bleDbgLen           = 0;
+int      bleDbgRssi          = 0;
+uint8_t  bleDbgBytes[16]     = {0};
 uint8_t  i2cSdaBoot          = 1;
 uint8_t  i2cSclBoot          = 1;
 uint8_t  i2cSdaPost          = 1;
@@ -811,9 +816,36 @@ class MeteoBleCallbacks : public BLEAdvertisedDeviceCallbacks {
   }
 
   void onResult(BLEAdvertisedDevice dev) override {
-    if (!dev.haveManufacturerData()) return;
+    portENTER_CRITICAL(&bleMux);
+    bleAnyCount++;
+    portEXIT_CRITICAL(&bleMux);
+
+    bool isMeteoName = dev.haveName() && (strstr(dev.getName().c_str(), "METEO") != nullptr);
+    if (!dev.haveManufacturerData()) {
+      if (isMeteoName) {
+        portENTER_CRITICAL(&bleMux);
+        if (!bleDbgPending) {
+          bleDbgPending = true;
+          bleDbgLen     = 0;
+          bleDbgRssi    = dev.getRSSI();
+        }
+        portEXIT_CRITICAL(&bleMux);
+      }
+      return;
+    }
+
     size_t len = 0;
     const uint8_t* bytes = toBytes(dev.getManufacturerData(), len);
+    if (isMeteoName || (len >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFF)) {
+      portENTER_CRITICAL(&bleMux);
+      if (!bleDbgPending) {
+        bleDbgPending = true;
+        bleDbgLen     = (uint8_t)((len > 16) ? 16 : len);
+        bleDbgRssi    = dev.getRSSI();
+        for (uint8_t i = 0; i < bleDbgLen; ++i) bleDbgBytes[i] = bytes[i];
+      }
+      portEXIT_CRITICAL(&bleMux);
+    }
     if (len >= 12) {
       parseOutdoorPacket(bytes, len, dev.getRSSI());
     }
@@ -1642,12 +1674,16 @@ static void printDiagReport(uint32_t now, const OutdoorData& od) {
                 (int)rtcValid, (unsigned)rtc.lastRaw0(), (unsigned)rtc.lastRaw1(),
                 (int)btnStuckAtBoot[0], (int)btnStuckAtBoot[1],
                 (int)btnStuckAtBoot[2], (int)btnStuckAtBoot[3]);
-  Serial.printf("[STAT] up=%lus scr=%u BTN=%d%d%d%d T=%.1f H=%.0f P=%.0fmm BLE_rx=%lu buzz=%d\n",
+  uint32_t anyCnt = 0;
+  portENTER_CRITICAL(&bleMux);
+  anyCnt = bleAnyCount;
+  portEXIT_CRITICAL(&bleMux);
+  Serial.printf("[STAT] up=%lus scr=%u BTN=%d%d%d%d T=%.1f H=%.0f P=%.0fmm BLE_rx=%lu(any=%lu) buzz=%d\n",
                 (unsigned long)(now / 1000UL), (unsigned)screen,
                 digitalRead(PIN_BTN_MENU), digitalRead(PIN_BTN_UP),
                 digitalRead(PIN_BTN_DOWN), digitalRead(PIN_BTN_BACK),
                 (double)inTempC, (double)inHumPct, (double)inPressMm,
-                (unsigned long)bleRxCount,
+                (unsigned long)bleRxCount, (unsigned long)anyCnt,
                 (int)(buzzerToneActive || alarmActive || diagTestRunning));
 }
 
@@ -1737,7 +1773,7 @@ void setup() {
   pBLEScan->setAdvertisedDeviceCallbacks(&bleAdvCallbacks, true, true);
   pBLEScan->setActiveScan(false);
   pBLEScan->setInterval(100);
-  pBLEScan->setWindow(80);
+  pBLEScan->setWindow(95);
   bleScanDone = false;
   pBLEScan->start(BLE_SCAN_TIME_S, onBleScanComplete, false);
   Serial.println(F("[BLE] Scan started, entering loop."));
@@ -1767,11 +1803,35 @@ void loop() {
 
   // 2. Безопасное копирование последних уличных данных из BLE-потока
   OutdoorData od{};
+  bool hasDbg = false;
+  uint8_t dbgLen = 0;
+  int dbgRssi = 0;
+  uint8_t dbgBuf[16] = {0};
   portENTER_CRITICAL(&bleMux);
   bool gotNewBle = bleOut.newEvent;
   bleOut.newEvent = false;
   od = bleOut;
+  if (bleDbgPending) {
+    hasDbg = true;
+    dbgLen = bleDbgLen;
+    dbgRssi = bleDbgRssi;
+    for (uint8_t i = 0; i < dbgLen; ++i) dbgBuf[i] = bleDbgBytes[i];
+    bleDbgPending = false;
+  }
   portEXIT_CRITICAL(&bleMux);
+
+  static uint32_t lastBleRawLogMs = 0;
+  if (hasDbg && (now - lastBleRawLogMs) >= 1000UL) {
+    lastBleRawLogMs = now;
+    char hexStr[50] = {0};
+    size_t hpos = 0;
+    for (uint8_t i = 0; i < dbgLen && hpos + 4 < sizeof(hexStr); ++i) {
+      hpos += (size_t)snprintf(hexStr + hpos, sizeof(hexStr) - hpos,
+                               "%s%02X", (i > 0) ? " " : "", dbgBuf[i]);
+    }
+    Serial.printf("[BLE-RAW] rssi=%d mfgLen=%u hex=[%s]\n",
+                  dbgRssi, (unsigned)dbgLen, (dbgLen > 0) ? hexStr : "none");
+  }
 
   if (gotNewBle) {
     bleRxCount++;

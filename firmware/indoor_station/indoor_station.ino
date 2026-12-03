@@ -76,7 +76,79 @@ static const uint32_t BLE_SCAN_TIME_S        = 4;         // длительно�
 static const uint32_t STATS_SAVE_INTERVAL_MS = 600000UL;  // запись min/max статистики в NVS не чаще раз в 10 мин
 
 // ============================================================================
-//  2. ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ CRC И СОВМЕСТИМОСТИ ESP32 CORE 2.x / 3.x
+//  2. ПОЛЬЗОВАТЕЛЬСКИЕ ТИПЫ И СТРУКТУРЫ (ОБЪЯВЛЕНЫ ДО ФУНКЦИЙ ДЛЯ ARDUINO IDE)
+// ============================================================================
+struct DateTime {
+  uint8_t  sec;
+  uint8_t  min;
+  uint8_t  hour;
+  uint8_t  day;
+  uint8_t  month;
+  uint16_t year;
+};
+
+struct Settings {
+  bool    backlightOn;
+  bool    keyBeep;
+  bool    alarmEnabled;
+  uint8_t alarmHour;
+  uint8_t alarmMin;
+  bool    alertsEnabled;
+  int16_t inTempMinC;
+  int16_t inTempMaxC;
+  int16_t outTempMinC;
+  int16_t outTempMaxC;
+  uint8_t inHumMaxPct;
+};
+
+struct Stats {
+  float minInT, maxInT;
+  float minInH, maxInH;
+  float minPressMmHg, maxPressMmHg;
+  float minOutT, maxOutT;
+  float minOutH, maxOutH;
+  bool  hasIn;
+  bool  hasPress;
+  bool  hasOut;
+};
+
+struct OutdoorData {
+  bool     hasPacket;
+  bool     sensorError;
+  bool     manualSync;
+  uint8_t  seq;
+  float    tempC;
+  float    humPct;
+  int      rssi;
+  uint32_t lastRxMs;
+  bool     newEvent;
+};
+
+enum ScreenState : uint8_t {
+  SCR_MAIN = 0,
+  SCR_MENU,
+  SCR_EDIT_TIME,
+  SCR_EDIT_ALARM,
+  SCR_EDIT_LIMITS,
+  SCR_VIEW_STATS,
+  SCR_DIAGNOSTICS
+};
+
+enum ButtonId : uint8_t { BTN_NONE = 0, BTN_MENU, BTN_UP, BTN_DOWN, BTN_BACK };
+
+struct ButtonTracker {
+  uint8_t  pin;
+  ButtonId id;
+  bool     lastRaw;
+  bool     stableState;
+  uint32_t lastChangeMs;
+  uint32_t pressedSinceMs;
+  uint32_t lastRepeatMs;
+  bool     allowRepeat;
+};
+
+// ============================================================================
+//  2.1. ВСПОМОГАТЕЛЬНАЯ ФУНКЦИЯ CRC-8
 // ============================================================================
 static uint8_t calcCrc8(const uint8_t* data, size_t len) {
   uint8_t crc = 0xFF;
@@ -87,16 +159,6 @@ static uint8_t calcCrc8(const uint8_t* data, size_t len) {
     }
   }
   return crc;
-}
-
-// Перегрузки для прозрачной совместимости String (Core 3.x) и std::string (Core 2.x)
-static inline const uint8_t* mfgBytes(const std::string& s, size_t& outLen) {
-  outLen = s.length();
-  return reinterpret_cast<const uint8_t*>(s.data());
-}
-static inline const uint8_t* mfgBytes(const String& s, size_t& outLen) {
-  outLen = s.length();
-  return reinterpret_cast<const uint8_t*>(s.c_str());
 }
 
 // ============================================================================
@@ -517,15 +579,6 @@ private:
 // ============================================================================
 //  6. ДРАЙВЕР ЧАСОВ РЕАЛЬНОГО ВРЕМЕНИ DS1302 (GPIO16=RST, GPIO17=DAT, GPIO19=CLK)
 // ============================================================================
-struct DateTime {
-  uint8_t sec;
-  uint8_t min;
-  uint8_t hour;
-  uint8_t day;
-  uint8_t month;
-  uint16_t year;
-};
-
 class Ds1302Rtc {
 public:
   void begin(uint8_t pinRst, uint8_t pinDat, uint8_t pinClk) {
@@ -640,55 +693,7 @@ private:
   }
 };
 
-// ============================================================================
-//  7. СТРУКТУРЫ ДАННЫХ, НАСТРОЙКИ И СТАТИСТИКА (NVS)
-// ============================================================================
-struct Settings {
-  bool    backlightOn;
-  bool    keyBeep;
-  bool    alarmEnabled;
-  uint8_t alarmHour;
-  uint8_t alarmMin;
-  bool    alertsEnabled;
-  int16_t inTempMinC;
-  int16_t inTempMaxC;
-  int16_t outTempMinC;
-  int16_t outTempMaxC;
-  uint8_t inHumMaxPct;
-};
-
-struct Stats {
-  float minInT, maxInT;
-  float minInH, maxInH;
-  float minPressMmHg, maxPressMmHg;
-  float minOutT, maxOutT;
-  float minOutH, maxOutH;
-  bool  hasIn;
-  bool  hasPress;
-  bool  hasOut;
-};
-
-struct OutdoorData {
-  bool     hasPacket;
-  bool     sensorError;
-  bool     manualSync;
-  uint8_t  seq;
-  float    tempC;
-  float    humPct;
-  int      rssi;
-  uint32_t lastRxMs;
-  bool     newEvent;
-};
-
-enum ScreenState : uint8_t {
-  SCR_MAIN = 0,
-  SCR_MENU,
-  SCR_EDIT_TIME,
-  SCR_EDIT_ALARM,
-  SCR_EDIT_LIMITS,
-  SCR_VIEW_STATS,
-  SCR_DIAGNOSTICS
-};
+// (Структуры Settings, Stats, OutdoorData и ScreenState объявлены в разделе 2)
 
 // ============================================================================
 //  8. ГЛОБАЛЬНЫЕ ОБЪЕКТЫ И СОСТОЯНИЕ СИСТЕМЫ
@@ -775,10 +780,20 @@ static void parseOutdoorPacket(const uint8_t* data, size_t len, int rssi) {
 }
 
 class MeteoBleCallbacks : public BLEAdvertisedDeviceCallbacks {
+  // Перегрузки внутри класса для совместимости String (Core 3.x) и std::string (Core 2.x)
+  static const uint8_t* toBytes(const std::string& s, size_t& outLen) {
+    outLen = s.length();
+    return reinterpret_cast<const uint8_t*>(s.data());
+  }
+  static const uint8_t* toBytes(const String& s, size_t& outLen) {
+    outLen = s.length();
+    return reinterpret_cast<const uint8_t*>(s.c_str());
+  }
+
   void onResult(BLEAdvertisedDevice dev) override {
     if (!dev.haveManufacturerData()) return;
     size_t len = 0;
-    const uint8_t* bytes = mfgBytes(dev.getManufacturerData(), len);
+    const uint8_t* bytes = toBytes(dev.getManufacturerData(), len);
     if (len >= 12) {
       parseOutdoorPacket(bytes, len, dev.getRSSI());
     }
@@ -852,18 +867,7 @@ static void loadNvs() {
 // ============================================================================
 //  11. ОБРАБОТКА КНОПОК (С АНТИДРЕБЕЗГОМ И АВТОПОВТОРОМ ДЛЯ UP / DOWN)
 // ============================================================================
-enum ButtonId : uint8_t { BTN_NONE = 0, BTN_MENU, BTN_UP, BTN_DOWN, BTN_BACK };
-
-struct ButtonTracker {
-  uint8_t  pin;
-  ButtonId id;
-  bool     lastRaw;
-  bool     stableState;
-  uint32_t lastChangeMs;
-  uint32_t pressedSinceMs;
-  uint32_t lastRepeatMs;
-  bool     allowRepeat;
-};
+// (ButtonId и ButtonTracker объявлены в разделе 2)
 
 static ButtonTracker buttons[4] = {
   {PIN_BTN_MENU, BTN_MENU, HIGH, HIGH, 0, 0, 0, false},

@@ -739,11 +739,17 @@ uint32_t keyBeepUntilMs      = 0;
 
 // Диагностика и индикация
 bool     diagTestRunning     = false;
+uint8_t  diagTestPhase       = 0;
 uint32_t diagTestStartMs     = 0;
 uint32_t blueLedPulseUntilMs = 0;
 uint32_t lastSensorStartMs   = 0;
 uint32_t lastStatsSaveMs     = 0;
 bool     statsDirty          = false;
+int      bootResetReason     = 0;
+bool     btnStuckAtBoot[4]   = {false, false, false, false};
+uint32_t lastDiagPrintMs     = 0;
+bool     initialDiagPrinted  = false;
+uint32_t bleRxCount          = 0;
 
 // ============================================================================
 //  9. BLE-СКАНИРОВАНИЕ (РАСШИФРОВКА ПАКЕТА ОТ УЛИЧНОГО БЛОКА)
@@ -982,28 +988,38 @@ static void updateIndicatorsAndAlarm(const OutdoorData& od) {
   if (diagTestRunning) {
     uint32_t el = now - diagTestStartMs;
     if (el < 350UL) {
-      digitalWrite(PIN_LED_GREEN, HIGH);
-      digitalWrite(PIN_LED_BLUE, LOW);
-      digitalWrite(PIN_LED_RED, LOW);
-      tone(PIN_BUZZER, 1800);
-      buzzerToneActive = true;
+      if (diagTestPhase != 1) {
+        diagTestPhase = 1;
+        digitalWrite(PIN_LED_GREEN, HIGH);
+        digitalWrite(PIN_LED_BLUE, LOW);
+        digitalWrite(PIN_LED_RED, LOW);
+        tone(PIN_BUZZER, 1800);
+        buzzerToneActive = true;
+      }
     } else if (el < 700UL) {
-      digitalWrite(PIN_LED_GREEN, LOW);
-      digitalWrite(PIN_LED_BLUE, HIGH);
-      digitalWrite(PIN_LED_RED, LOW);
-      tone(PIN_BUZZER, 2200);
-      buzzerToneActive = true;
+      if (diagTestPhase != 2) {
+        diagTestPhase = 2;
+        digitalWrite(PIN_LED_GREEN, LOW);
+        digitalWrite(PIN_LED_BLUE, HIGH);
+        digitalWrite(PIN_LED_RED, LOW);
+        tone(PIN_BUZZER, 2200);
+        buzzerToneActive = true;
+      }
     } else if (el < 1050UL) {
-      digitalWrite(PIN_LED_GREEN, LOW);
-      digitalWrite(PIN_LED_BLUE, LOW);
-      digitalWrite(PIN_LED_RED, HIGH);
-      tone(PIN_BUZZER, 2600);
-      buzzerToneActive = true;
+      if (diagTestPhase != 3) {
+        diagTestPhase = 3;
+        digitalWrite(PIN_LED_GREEN, LOW);
+        digitalWrite(PIN_LED_BLUE, LOW);
+        digitalWrite(PIN_LED_RED, HIGH);
+        tone(PIN_BUZZER, 2600);
+        buzzerToneActive = true;
+      }
     } else {
       digitalWrite(PIN_LED_GREEN, LOW);
       digitalWrite(PIN_LED_BLUE, LOW);
       digitalWrite(PIN_LED_RED, LOW);
       stopBuzzerHard();
+      diagTestPhase = 0;
       diagTestRunning = false;
     }
     return;
@@ -1215,6 +1231,7 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
         screen = SCR_MENU;
       } else if (btn == BTN_UP) {
         if (!diagTestRunning) {
+          diagTestPhase = 0;
           diagTestRunning = true;
           diagTestStartMs = millis();
           lcd.fillTestPattern();
@@ -1464,11 +1481,32 @@ static void renderDiagnosticsScreen(const OutdoorData& od) {
   lcd.printLine(3, r3);
 }
 
+static void printDiagReport(uint32_t now, const OutdoorData& od) {
+  (void)od;
+  Serial.printf("[DIAG] rst=%d LCD=0x%02X(bl=%d) AHT=%d(ok=%d) BMP=0x%02X(ok=%d) RTC=%d stuckBtn=%d%d%d%d\n",
+                bootResetReason,
+                lcd.isPresent() ? lcd.address() : 0, (int)lcd.getBacklight(),
+                (int)aht20.isPresent(), (int)aht20.isValid(),
+                bmp280.isPresent() ? bmp280.address() : 0, (int)bmp280.isValid(),
+                (int)rtcValid,
+                (int)btnStuckAtBoot[0], (int)btnStuckAtBoot[1],
+                (int)btnStuckAtBoot[2], (int)btnStuckAtBoot[3]);
+  Serial.printf("[STAT] up=%lus scr=%u BTN=%d%d%d%d T=%.1f H=%.0f P=%.0fmm BLE_rx=%lu buzz=%d\n",
+                (unsigned long)(now / 1000UL), (unsigned)screen,
+                digitalRead(PIN_BTN_MENU), digitalRead(PIN_BTN_UP),
+                digitalRead(PIN_BTN_DOWN), digitalRead(PIN_BTN_BACK),
+                (double)inTempC, (double)inHumPct, (double)inPressMm,
+                (unsigned long)bleRxCount,
+                (int)(buzzerToneActive || alarmActive || diagTestRunning));
+}
+
 // ============================================================================
 //  16. SETUP И ОСНОВНОЙ ЦИКЛ LOOP
 // ============================================================================
 void setup() {
   Serial.begin(115200);
+  delay(300);
+  Serial.println();
   Serial.println(F("\n[METEO-IN] Starting Indoor Weather Station..."));
 
   pinMode(PIN_LED_GREEN, OUTPUT);
@@ -1484,8 +1522,16 @@ void setup() {
   pinMode(PIN_BTN_UP,   INPUT_PULLUP);
   pinMode(PIN_BTN_DOWN, INPUT_PULLUP);
   pinMode(PIN_BTN_BACK, INPUT_PULLUP);
+  delay(5);
+  for (uint8_t i = 0; i < 4; ++i) {
+    bool lvl = digitalRead(buttons[i].pin);
+    buttons[i].lastRaw = lvl;
+    buttons[i].stableState = lvl;
+    btnStuckAtBoot[i] = (lvl == LOW);
+  }
 
-  Serial.printf("[BOOT] Reset reason=%d\n", (int)esp_reset_reason());
+  bootResetReason = (int)esp_reset_reason();
+  Serial.printf("[BOOT] Reset reason=%d\n", bootResetReason);
   Serial.printf("[BTN] Boot states: MNU=%d UP=%d DN=%d BCK=%d (1=OK,0=PRESSED/SHORT)\n",
                 digitalRead(PIN_BTN_MENU), digitalRead(PIN_BTN_UP),
                 digitalRead(PIN_BTN_DOWN), digitalRead(PIN_BTN_BACK));
@@ -1539,9 +1585,17 @@ void setup() {
   pBLEScan->start(BLE_SCAN_TIME_S, onBleScanComplete, false);
   Serial.println(F("[BLE] Scan started, entering loop."));
 
+  // Повторная синхронизация LCD после пика потребления BLE-радиомодуля
+  delay(100);
+  if (lcd.begin()) {
+    lcd.setBacklight(true);
+  }
+
   digitalWrite(PIN_BUZZER, LOW);
-  delay(300);
+  delay(200);
   lastStatsSaveMs = millis();
+  lastDiagPrintMs = millis();
+  initialDiagPrinted = false;
 }
 
 void loop() {
@@ -1563,6 +1617,7 @@ void loop() {
   portEXIT_CRITICAL(&bleMux);
 
   if (gotNewBle) {
+    bleRxCount++;
     blueLedPulseUntilMs = now + 250UL;
     if (!od.sensorError) {
       updateOutdoorStats(od.tempC, od.humPct);
@@ -1608,7 +1663,15 @@ void loop() {
   handleInput(btn, od);
   updateIndicatorsAndAlarm(od);
 
-  // 6. Обновление дисплея (не чаще раз в 150 мс либо сразу после нажатия кнопки)
+  // 6. Периодический отчёт диагностики в Serial (через 1.5 с после старта, далее раз в 5 с)
+  if ((!initialDiagPrinted && (now - lastDiagPrintMs) >= 1500UL) ||
+      (now - lastDiagPrintMs) >= 5000UL) {
+    initialDiagPrinted = true;
+    lastDiagPrintMs = now;
+    printDiagReport(now, od);
+  }
+
+  // 7. Обновление дисплея (не чаще раз в 150 мс либо сразу после нажатия кнопки)
   static uint32_t lastUiMs = 0;
   if (btn != BTN_NONE || (now - lastUiMs) >= 150UL) {
     lastUiMs = now;

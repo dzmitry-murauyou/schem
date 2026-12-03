@@ -1,0 +1,355 @@
+/*
+ * ============================================================================
+ *  МЕТЕОСТАНЦИЯ ESP32 — УЛИЧНЫЙ БЛОК (BLE-МАЯК + DEEP SLEEP + DHT22)
+ * ============================================================================
+ *  Совместим с комнатным блоком: firmware/indoor_station/indoor_station.ino
+ *  Совместим с Arduino ESP32 Core 2.x (2.0.17) и Core 3.x (3.0.x+)
+ *  Сторонние библиотеки НЕ требуются (драйвер DHT22 встроен в скетч).
+ *
+ *  Подключение периферии к ESP32 DevKit V1 (30 pin):
+ *    - Датчик DHT22 (AM2302):
+ *        * VCC  -> 3V3 (НЕ на VIN!)
+ *        * DATA -> GPIO4 + подтягивающий резистор 4,7 кОм на 3V3
+ *                  (если DHT22 на готовой 3-пиновой платке, резистор обычно уже есть)
+ *        * GND  -> GND
+ *    - Кнопка синхронизации SB5 (принудительная отправка пакета):
+ *        * Один контакт -> GPIO33 + внешний подтягивающий резистор 10 кОм на 3V3
+ *        * Второй контакт -> GND
+ *    - Индикаторный светодиод HL4 (вспышка при передаче / ошибке):
+ *        * Анод (+)  -> GPIO25 через резистор 680 Ом (или 470 Ом..1 кОм)
+ *        * Катод (-) -> GND
+ *    - Питание:
+ *        * 3 x AAA (4,5 В) -> "+" на VIN, "-" на GND (при прошивке по USB батарейки отключать!)
+ *        * Li-Ion 1x18650 напрямую на 3V3 НЕ ПОДКЛЮЧАТЬ (4,2 В спалит ESP32!).
+ *          Для 18650 нужен либо 2x18650 на VIN, либо 1x18650 через стабилизатор 3,3 В
+ *          с малым падением (HT7333 / MCP1700-3302) / повышайку 5 В на VIN.
+ *
+ *  В Arduino IDE выберите:
+ *    - Board: "ESP32 Dev Module" (или "DOIT ESP32 DEVKIT V1")
+ *    - Partition Scheme: "Default 4MB with spiffs" (или "Minimal SPIFFS" / "Huge APP")
+ *    - Serial Monitor: 115200 baud
+ * ============================================================================
+ */
+
+#include <Arduino.h>
+#include <BLEDevice.h>
+#include <BLEUtils.h>
+#include <BLEAdvertising.h>
+#include <esp_sleep.h>
+#include <esp_bt.h>
+#include <driver/rtc_io.h>
+#include <math.h>
+#include <string>
+
+// ============================================================================
+//  1. НАСТРОЙКИ ПИТАНИЯ, ИНТЕРВАЛА И ПИНОВ
+// ============================================================================
+static const uint8_t  PIN_DHT_DATA       = 4;    // GPIO4  (DHT22 DATA + 4,7 кОм к 3V3)
+static const uint8_t  PIN_SYNC_BTN       = 33;   // GPIO33 (SB5 на GND + 10 кОм к 3V3, RTC EXT0)
+static const uint8_t  PIN_LED            = 25;   // GPIO25 (HL4 через 680 Ом на GND)
+
+static const uint32_t SLEEP_INTERVAL_S   = 60;   // период отправки данных в секундах (по проекту 60 с)
+static const uint32_t BLE_ADV_WINDOW_MS  = 450;  // длительность BLE-вещания за 1 цикл, мс
+
+// ============================================================================
+//  2. СОХРАНЯЕМЫЕ В RTC-ПАМЯТИ ДАННЫЕ (НЕ СТИРАЮТСЯ В DEEP SLEEP)
+// ============================================================================
+RTC_DATA_ATTR static uint8_t  rtcSeq       = 0;
+RTC_DATA_ATTR static uint32_t rtcBootCount = 0;
+
+static portMUX_TYPE dhtMux = portMUX_INITIALIZER_UNLOCKED;
+
+// ============================================================================
+//  3. ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ: CRC-8 И BLE-СОВМЕСТИМОСТЬ CORE 2.x / 3.x
+// ============================================================================
+static uint8_t calcCrc8(const uint8_t* data, size_t len) {
+  uint8_t crc = 0xFF;
+  for (size_t i = 0; i < len; ++i) {
+    crc ^= data[i];
+    for (uint8_t b = 0; b < 8; ++b) {
+      crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x31) : (uint8_t)(crc << 1);
+    }
+  }
+  return crc;
+}
+
+// Перегрузки под сигнатуры Core 2.x (std::string) и Core 3.x (String),
+// корректно передающие буфер с нулевыми байтами (например, при 0.00 °C).
+template <typename T>
+static auto setAdvManufacturerBytes(T& advData, const uint8_t* buf, size_t len, int)
+    -> decltype(advData.setManufacturerData(std::string()), void()) {
+  advData.setManufacturerData(std::string(reinterpret_cast<const char*>(buf), len));
+}
+
+template <typename T>
+static auto setAdvManufacturerBytes(T& advData, const uint8_t* buf, size_t len, long)
+    -> decltype(advData.setManufacturerData(String()), void()) {
+  advData.setManufacturerData(String(reinterpret_cast<const char*>(buf), (unsigned int)len));
+}
+
+// ============================================================================
+//  4. ВСТРОЕННЫЙ ДРАЙВЕР ДАТЧИКА DHT22 (AM2302)
+// ============================================================================
+static bool dhtWaitLevel(uint8_t pin, int level, uint32_t timeoutUs, uint32_t* elapsedUs = nullptr) {
+  uint32_t start = micros();
+  while (digitalRead(pin) != level) {
+    if ((uint32_t)(micros() - start) > timeoutUs) {
+      return false;
+    }
+  }
+  if (elapsedUs != nullptr) {
+    *elapsedUs = (uint32_t)(micros() - start);
+  }
+  return true;
+}
+
+static bool readDht22Once(uint8_t pin, float& outTempC, float& outHumPct) {
+  uint8_t data[5] = {0, 0, 0, 0, 0};
+
+  // Убедимся, что линия в покое (подтяжка к 3,3 В)
+  pinMode(pin, INPUT_PULLUP);
+  delayMicroseconds(50);
+
+  // Стартовый импульс: LOW >= 1 мс (делаем 2 мс для надёжности)
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, LOW);
+  delay(2);
+
+  portENTER_CRITICAL(&dhtMux);
+
+  // Отпускаем линию, внешняя подтяжка 4,7 кОм (и внутренняя) поднимает её к 3,3 В
+  pinMode(pin, INPUT_PULLUP);
+
+  // Ждём короткого возврата в HIGH, затем ответ датчика: LOW ~80 мкс -> HIGH ~80 мкс
+  bool ok = dhtWaitLevel(pin, HIGH, 80) &&
+            dhtWaitLevel(pin, LOW,  120) &&
+            dhtWaitLevel(pin, HIGH, 150) &&
+            dhtWaitLevel(pin, LOW,  150);
+
+  if (ok) {
+    for (uint8_t i = 0; i < 40; ++i) {
+      uint32_t tLow = 0, tHigh = 0;
+      if (!dhtWaitLevel(pin, HIGH, 120, &tLow) ||
+          !dhtWaitLevel(pin, LOW,  150, &tHigh)) {
+        ok = false;
+        break;
+      }
+      (void)tLow;
+      // У DHT22: логический '0' ~ 26..28 мкс HIGH, логическая '1' ~ 70 мкс HIGH
+      data[i / 8] <<= 1;
+      if (tHigh > 45UL) {
+        data[i / 8] |= 1;
+      }
+    }
+  }
+
+  portEXIT_CRITICAL(&dhtMux);
+
+  if (!ok) {
+    return false;
+  }
+
+  uint8_t csum = (uint8_t)(data[0] + data[1] + data[2] + data[3]);
+  if (csum != data[4]) {
+    Serial.printf("[DHT22] CRC mismatch: calc=0x%02X got=0x%02X\n", csum, data[4]);
+    return false;
+  }
+
+  uint16_t rawH = (uint16_t)(((uint16_t)data[0] << 8) | data[1]);
+  uint16_t rawT = (uint16_t)((((uint16_t)(data[2] & 0x7F)) << 8) | data[3]);
+
+  float hum  = (float)rawH * 0.1f;
+  float temp = (float)rawT * 0.1f;
+  if (data[2] & 0x80) {
+    temp = -temp;
+  }
+
+  if (hum < 0.0f || hum > 100.0f || temp < -45.0f || temp > 85.0f) {
+    Serial.printf("[DHT22] Out of range: T=%.1f H=%.1f\n", (double)temp, (double)hum);
+    return false;
+  }
+
+  outTempC  = temp;
+  outHumPct = hum;
+  return true;
+}
+
+static bool readDht22WithRetry(uint8_t pin, bool coldBoot, float& outTempC, float& outHumPct) {
+  // После подачи питания DHT22 требуется ~1 с на стабилизацию
+  delay(coldBoot ? 1100UL : 250UL);
+
+  for (uint8_t attempt = 1; attempt <= 3; ++attempt) {
+    if (readDht22Once(pin, outTempC, outHumPct)) {
+      return true;
+    }
+    Serial.printf("[DHT22] Attempt %u/3 failed\n", (unsigned)attempt);
+    if (attempt < 3) {
+      delay(2100UL);  // паспортный период опроса DHT22 >= 2 c
+    }
+  }
+  return false;
+}
+
+// ============================================================================
+//  5. ФОРМИРОВАНИЕ И ОТПРАВКА BLE-ПАКЕТА
+// ============================================================================
+static void broadcastWeatherPacket(bool sensorOk, float tempC, float humPct, bool manualSync, uint8_t seq) {
+  // Формат 12 байт: [FF FF 'W' 'S' 0x01 seq t_lo t_hi h_lo h_hi flags crc8]
+  // Запасной 13-й байт 0x00 гарантирует безопасное чтение в String(..., len)
+  uint8_t pkt[13] = {0};
+  pkt[0] = 0xFF;
+  pkt[1] = 0xFF;
+  pkt[2] = 'W';
+  pkt[3] = 'S';
+  pkt[4] = 0x01;
+  pkt[5] = seq;
+
+  int16_t  tRaw  = INT16_MIN;
+  uint16_t hRaw  = 0xFFFF;
+  uint8_t  flags = 0;
+
+  if (sensorOk) {
+    long tScaled = lroundf(tempC * 100.0f);
+    long hScaled = lroundf(humPct * 10.0f);
+    if (tScaled < -32767L) tScaled = -32767L;
+    if (tScaled >  32767L) tScaled =  32767L;
+    if (hScaled <      0L) hScaled =      0L;
+    if (hScaled >   1000L) hScaled =   1000L;
+    tRaw = (int16_t)tScaled;
+    hRaw = (uint16_t)hScaled;
+  } else {
+    flags |= 0x01;  // ошибка датчика
+  }
+
+  if (manualSync) {
+    flags |= 0x02;  // внеочередной пакет по кнопке SB5
+  }
+
+  pkt[6]  = (uint8_t)(tRaw & 0xFF);
+  pkt[7]  = (uint8_t)((tRaw >> 8) & 0xFF);
+  pkt[8]  = (uint8_t)(hRaw & 0xFF);
+  pkt[9]  = (uint8_t)((hRaw >> 8) & 0xFF);
+  pkt[10] = flags;
+  pkt[11] = calcCrc8(&pkt[2], 9);
+
+  Serial.printf("[BLE] Init & advertise seq=%u ok=%d T=%.2f H=%.1f flags=0x%02X crc=0x%02X\n",
+                (unsigned)seq, (int)sensorOk,
+                sensorOk ? (double)tempC : 0.0,
+                sensorOk ? (double)humPct : 0.0,
+                (unsigned)flags, (unsigned)pkt[11]);
+
+  BLEDevice::init("METEO-OUT");
+  BLEDevice::setPower(ESP_PWR_LVL_P9);  // максимальная дальность (+9 дБм)
+
+  BLEAdvertising* pAdv = BLEDevice::getAdvertising();
+  BLEAdvertisementData advData;
+  advData.setFlags(ESP_BLE_ADV_FLAG_GEN_DISC | ESP_BLE_ADV_FLAG_BREDR_NOT_SPT);
+  setAdvManufacturerBytes(advData, pkt, 12, 0);
+  advData.setName("METEO-OUT");
+
+  pAdv->setAdvertisementType(ADV_TYPE_NONCONN_IND);
+  pAdv->setScanResponse(false);  // комнатный блок использует пассивный скан
+  pAdv->setMinInterval(0x40);    // 40 мс
+  pAdv->setMaxInterval(0x60);    // 60 мс
+  pAdv->setAdvertisementData(advData);
+
+  delay(25);  // ждём применения advData стеком Bluedroid
+  BLEDevice::startAdvertising();
+  delay(BLE_ADV_WINDOW_MS);
+  BLEDevice::stopAdvertising();
+  delay(25);
+  BLEDevice::deinit(false);
+}
+
+// ============================================================================
+//  6. ИНДИКАЦИЯ И ПЕРЕХОД В ГЛУБОКИЙ СОН (DEEP SLEEP)
+// ============================================================================
+static void blinkStatusLed(bool sensorOk, bool manualSync) {
+  pinMode(PIN_LED, OUTPUT);
+  if (!sensorOk) {
+    // Ошибка DHT22 — двойная вспышка
+    for (uint8_t i = 0; i < 2; ++i) {
+      digitalWrite(PIN_LED, HIGH);
+      delay(80);
+      digitalWrite(PIN_LED, LOW);
+      delay(80);
+    }
+  } else if (manualSync) {
+    // Ручная синхронизация по кнопке SB5 — уверенная вспышка 180 мс
+    digitalWrite(PIN_LED, HIGH);
+    delay(180);
+    digitalWrite(PIN_LED, LOW);
+  } else {
+    // Штатная передача — короткая экономная вспышка 70 мс
+    digitalWrite(PIN_LED, HIGH);
+    delay(70);
+    digitalWrite(PIN_LED, LOW);
+  }
+}
+
+static void goToDeepSleep() {
+  // Если кнопку SB5 всё ещё держат нажатой — дождёмся отпускания (до 3 с),
+  // чтобы после засыпания EXT0 не разбудил плату мгновенно повторно.
+  uint32_t waitStart = millis();
+  while (digitalRead(PIN_SYNC_BTN) == LOW && (millis() - waitStart) < 3000UL) {
+    delay(20);
+  }
+  delay(20);
+
+  // Отключаем выходы перед сном (убираем паразитный ток через подтяжку DHT22 и светодиод)
+  digitalWrite(PIN_LED, LOW);
+  pinMode(PIN_LED, INPUT);
+  pinMode(PIN_DHT_DATA, INPUT);
+
+  // Настраиваем пробуждение по таймеру и по нажатию SB5 (LOW на GPIO33)
+  esp_sleep_enable_timer_wakeup((uint64_t)SLEEP_INTERVAL_S * 1000000ULL);
+  rtc_gpio_pullup_en(GPIO_NUM_33);
+  rtc_gpio_pulldown_dis(GPIO_NUM_33);
+  esp_sleep_enable_ext0_wakeup(GPIO_NUM_33, 0);
+
+  Serial.printf("[SLEEP] Deep sleep for %lu s (SB5=GPIO33 wakeup enabled)...\n",
+                (unsigned long)SLEEP_INTERVAL_S);
+  Serial.flush();
+  esp_deep_sleep_start();
+}
+
+// ============================================================================
+//  7. SETUP / LOOP (В DEEP SLEEP ВЕСЬ ЦИКЛ ВЫПОЛНЯЕТСЯ В SETUP)
+// ============================================================================
+void setup() {
+  Serial.begin(115200);
+  delay(80);
+
+  // Возвращаем GPIO33 из RTC-режима в обычный цифровой вход после сна
+  rtc_gpio_deinit(GPIO_NUM_33);
+  pinMode(PIN_SYNC_BTN, INPUT_PULLUP);
+  pinMode(PIN_LED, OUTPUT);
+  digitalWrite(PIN_LED, LOW);
+
+  esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
+  bool manualSync = (wakeCause == ESP_SLEEP_WAKEUP_EXT0) || (digitalRead(PIN_SYNC_BTN) == LOW);
+  bool coldBoot   = (wakeCause == ESP_SLEEP_WAKEUP_UNDEFINED);
+
+  rtcBootCount++;
+  rtcSeq++;
+
+  Serial.printf("\n[METEO-OUT] Boot #%lu seq=%u wake=%d manual=%d\n",
+                (unsigned long)rtcBootCount, (unsigned)rtcSeq,
+                (int)wakeCause, (int)manualSync);
+
+  float tempC = NAN, humPct = NAN;
+  bool ok = readDht22WithRetry(PIN_DHT_DATA, coldBoot, tempC, humPct);
+  if (ok) {
+    Serial.printf("[DHT22] OK: T=%.1f C, H=%.1f %%\n", (double)tempC, (double)humPct);
+  } else {
+    Serial.println(F("[DHT22] ERROR: no response or bad checksum!"));
+  }
+
+  blinkStatusLed(ok, manualSync);
+  broadcastWeatherPacket(ok, tempC, humPct, manualSync, rtcSeq);
+  goToDeepSleep();
+}
+
+void loop() {
+  // Сюда выполнение не доходит, т.к. setup() переводит ESP32 в Deep Sleep
+}

@@ -734,6 +734,7 @@ bool     alarmActive         = false;
 bool     alarmMutedThisMin   = false;
 uint8_t  lastAlarmCheckMin   = 255;
 bool     buzzerToneActive    = false;
+uint32_t keyBeepUntilMs      = 0;
 
 // Диагностика и индикация
 bool     diagTestRunning     = false;
@@ -876,9 +877,21 @@ static ButtonTracker buttons[4] = {
   {PIN_BTN_BACK, BTN_BACK, HIGH, HIGH, 0, 0, 0, false}
 };
 
+static void stopBuzzerHard() {
+  keyBeepUntilMs = 0;
+  if (buzzerToneActive) {
+    noTone(PIN_BUZZER);
+    buzzerToneActive = false;
+  }
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);
+}
+
 static void beepShort(uint16_t freq = 2400, uint16_t durMs = 35) {
   if (!cfg.keyBeep || alarmActive || diagTestRunning) return;
-  tone(PIN_BUZZER, freq, durMs);
+  tone(PIN_BUZZER, freq);
+  buzzerToneActive = true;
+  keyBeepUntilMs = millis() + durMs;
 }
 
 static ButtonId pollButtons() {
@@ -987,7 +1000,7 @@ static void updateIndicatorsAndAlarm(const OutdoorData& od) {
       digitalWrite(PIN_LED_GREEN, LOW);
       digitalWrite(PIN_LED_BLUE, LOW);
       digitalWrite(PIN_LED_RED, LOW);
-      if (buzzerToneActive) { noTone(PIN_BUZZER); buzzerToneActive = false; }
+      stopBuzzerHard();
       diagTestRunning = false;
     }
     return;
@@ -1015,13 +1028,16 @@ static void updateIndicatorsAndAlarm(const OutdoorData& od) {
       tone(PIN_BUZZER, 2100);
       buzzerToneActive = true;
     } else if (!phase && buzzerToneActive) {
-      noTone(PIN_BUZZER);
-      buzzerToneActive = false;
+      stopBuzzerHard();
+    }
+  } else if (keyBeepUntilMs != 0) {
+    if ((int32_t)(now - keyBeepUntilMs) >= 0) {
+      keyBeepUntilMs = 0;
+      stopBuzzerHard();
     }
   } else {
     if (buzzerToneActive) {
-      noTone(PIN_BUZZER);
-      buzzerToneActive = false;
+      stopBuzzerHard();
     }
   }
 
@@ -1056,7 +1072,7 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
   if (alarmActive) {
     alarmActive = false;
     alarmMutedThisMin = true;
-    if (buzzerToneActive) { noTone(PIN_BUZZER); buzzerToneActive = false; }
+    stopBuzzerHard();
     return;
   }
 
@@ -1510,9 +1526,7 @@ void setup() {
   bleScanDone = false;
   pBLEScan->start(BLE_SCAN_TIME_S, onBleScanComplete, false);
 
-  if (cfg.keyBeep) {
-    tone(PIN_BUZZER, 2200, 60);
-  }
+  digitalWrite(PIN_BUZZER, LOW);
   delay(400);
   lcd.clear();
   lastStatsSaveMs = millis();

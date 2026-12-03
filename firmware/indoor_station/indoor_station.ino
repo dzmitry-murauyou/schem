@@ -916,17 +916,35 @@ static void beepShort(uint16_t freq = 1050, uint16_t durMs = 12) {
   keyBeepUntilMs = millis() + durMs + 15UL;
 }
 
+static const char* btnName(ButtonId id) {
+  switch (id) {
+    case BTN_MENU: return "MENU";
+    case BTN_UP:   return "UP";
+    case BTN_DOWN: return "DOWN";
+    case BTN_BACK: return "BACK";
+    default:       return "NONE";
+  }
+}
+
 static ButtonId pollButtons() {
   uint32_t now = millis();
+  static uint32_t lastRawLogMs[4] = {0, 0, 0, 0};
   for (uint8_t i = 0; i < 4; ++i) {
     ButtonTracker& b = buttons[i];
     bool raw = digitalRead(b.pin);
     if (raw != b.lastRaw) {
       b.lastRaw = raw;
       b.lastChangeMs = now;
+      if (raw == LOW && (now - lastRawLogMs[i]) >= 200UL) {
+        lastRawLogMs[i] = now;
+        Serial.printf("[BTN] raw %s(GPIO%u)=0\n", btnName(b.id), (unsigned)b.pin);
+      }
     }
-    if ((now - b.lastChangeMs) >= 35UL && raw != b.stableState) {
+    if ((now - b.lastChangeMs) >= 18UL && raw != b.stableState) {
       b.stableState = raw;
+      Serial.printf("[BTN] %s(GPIO%u) -> %s\n",
+                    btnName(b.id), (unsigned)b.pin,
+                    (b.stableState == LOW) ? "PRESS(0)" : "RELEASE(1)");
       if (b.stableState == LOW) {
         b.pressedSinceMs = now;
         b.lastRepeatMs = now;
@@ -1144,6 +1162,7 @@ static void updateIndicatorsAndAlarm(const OutdoorData& od) {
 // ============================================================================
 static void handleInput(ButtonId btn, const OutdoorData& od) {
   if (btn == BTN_NONE) return;
+  uint8_t prevScr = (uint8_t)screen;
 
   // Если звучит будильник — SB4 (BACK) или любая кнопка отключает сигнал
   if (alarmActive) {
@@ -1151,6 +1170,7 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
     alarmToneStep = 0;
     alarmMutedThisMin = true;
     stopBuzzerHard();
+    Serial.printf("[BTN] ACT %s cleared alarm (scr=%u)\n", btnName(btn), (unsigned)prevScr);
     return;
   }
 
@@ -1314,6 +1334,9 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
       }
       break;
   }
+
+  Serial.printf("[BTN] ACT %s scr=%u->%u menuIdx=%u\n",
+                btnName(btn), (unsigned)prevScr, (unsigned)screen, (unsigned)menuIdx);
 }
 
 // ============================================================================
@@ -1656,6 +1679,10 @@ void setup() {
     buttons[i].lastRaw = lvl;
     buttons[i].stableState = lvl;
     btnStuckAtBoot[i] = (lvl == LOW);
+    if (btnStuckAtBoot[i]) {
+      Serial.printf("[BTN] WARNING: %s(GPIO%u) is LOW at boot (short to GND or held)!\n",
+                    btnName(buttons[i].id), (unsigned)buttons[i].pin);
+    }
   }
 
   bootResetReason = (int)esp_reset_reason();

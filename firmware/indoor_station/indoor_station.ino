@@ -19,7 +19,7 @@
  *        * SB1 MENU = GPIO27
  *        * SB2 UP   = GPIO14
  *        * SB3 DOWN = GPIO13
- *        * SB4 BACK = GPIO32
+ *        * SB4 BACK = GPIO23
  *    - Светодиоды (активный HIGH, с учётом фактической распайки на плате):
  *        * HL1 Красный (тревога / ошибка)      = GPIO25
  *        * HL2 Зелёный (статус / сердцебиение) = GPIO26
@@ -68,7 +68,7 @@ static const uint8_t PIN_BUZZER    = 18;  // HA1
 static const uint8_t PIN_BTN_MENU  = 27;  // SB1
 static const uint8_t PIN_BTN_UP    = 14;  // SB2
 static const uint8_t PIN_BTN_DOWN  = 13;  // SB3
-static const uint8_t PIN_BTN_BACK  = 32;  // SB4
+static const uint8_t PIN_BTN_BACK  = 23;  // SB4 (перенесено с GPIO32 на GPIO23)
 
 // Тайминги и параметры
 static const uint32_t BLE_TIMEOUT_MS         = 180000UL;  // 180 с (согласно табл. 3.2 записки)

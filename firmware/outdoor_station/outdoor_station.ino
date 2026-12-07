@@ -15,9 +15,6 @@
  *    - Кнопка синхронизации SB5 (принудительная отправка пакета):
  *        * Один контакт -> GPIO33 + внешний подтягивающий резистор 10 кОм на 3V3
  *        * Второй контакт -> GND
- *    - Индикаторный светодиод HL4 (вспышка при передаче / ошибке):
- *        * Анод (+)  -> GPIO25 через резистор 680 Ом (или 470 Ом..1 кОм)
- *        * Катод (-) -> GND
  *    - Питание:
  *        * 3 x AAA (4,5 В) -> "+" на VIN, "-" на GND (при прошивке по USB батарейки отключать!)
  *        * Li-Ion 1x18650 напрямую на 3V3 НЕ ПОДКЛЮЧАТЬ (4,2 В спалит ESP32!).
@@ -45,7 +42,6 @@
 // ============================================================================
 static const uint8_t  PIN_DHT_DATA       = 4;    // GPIO4  (DHT22 DATA + 4,7 кОм к 3V3)
 static const uint8_t  PIN_SYNC_BTN       = 33;   // GPIO33 (SB5 на GND + 10 кОм к 3V3, RTC EXT0)
-static const uint8_t  PIN_LED            = 25;   // GPIO25 (HL4 через 680 Ом на GND)
 
 static const uint32_t SLEEP_INTERVAL_S   = 60;   // период отправки данных в секундах (по проекту 60 с)
 static const uint32_t BLE_ADV_WINDOW_MS  = 1000; // длительность BLE-вещания за 1 цикл, мс
@@ -314,31 +310,8 @@ static void broadcastWeatherPacket(bool sensorOk, float tempC, float humPct, boo
 }
 
 // ============================================================================
-//  6. ИНДИКАЦИЯ И ПЕРЕХОД В ГЛУБОКИЙ СОН (DEEP SLEEP)
+//  6. ПЕРЕХОД В ГЛУБОКИЙ СОН (DEEP SLEEP)
 // ============================================================================
-static void blinkStatusLed(bool sensorOk, bool manualSync) {
-  pinMode(PIN_LED, OUTPUT);
-  if (!sensorOk) {
-    // Ошибка DHT22 — двойная вспышка
-    for (uint8_t i = 0; i < 2; ++i) {
-      digitalWrite(PIN_LED, HIGH);
-      delay(80);
-      digitalWrite(PIN_LED, LOW);
-      delay(80);
-    }
-  } else if (manualSync) {
-    // Ручная синхронизация по кнопке SB5 — уверенная вспышка 180 мс
-    digitalWrite(PIN_LED, HIGH);
-    delay(180);
-    digitalWrite(PIN_LED, LOW);
-  } else {
-    // Штатная передача — короткая экономная вспышка 70 мс
-    digitalWrite(PIN_LED, HIGH);
-    delay(70);
-    digitalWrite(PIN_LED, LOW);
-  }
-}
-
 static void goToDeepSleep() {
   // Если кнопку SB5 всё ещё держат нажатой — дождёмся отпускания (до 3 с),
   // чтобы после засыпания EXT0 не разбудил плату мгновенно повторно.
@@ -348,9 +321,7 @@ static void goToDeepSleep() {
   }
   delay(20);
 
-  // Отключаем выходы перед сном (убираем паразитный ток через подтяжку DHT22 и светодиод)
-  digitalWrite(PIN_LED, LOW);
-  pinMode(PIN_LED, INPUT);
+  // Отключаем вывод датчика перед сном (убираем паразитный ток через подтяжку DHT22)
   pinMode(PIN_DHT_DATA, INPUT);
 
   // Настраиваем пробуждение по таймеру и по нажатию SB5 (LOW на GPIO33)
@@ -375,8 +346,6 @@ void setup() {
   // Возвращаем GPIO33 из RTC-режима в обычный цифровой вход после сна
   rtc_gpio_deinit(GPIO_NUM_33);
   pinMode(PIN_SYNC_BTN, INPUT_PULLUP);
-  pinMode(PIN_LED, OUTPUT);
-  digitalWrite(PIN_LED, LOW);
 
   esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
   bool manualSync = (wakeCause == ESP_SLEEP_WAKEUP_EXT0) || (digitalRead(PIN_SYNC_BTN) == LOW);
@@ -397,7 +366,6 @@ void setup() {
     Serial.println(F("[DHT22] ERROR: no response or bad checksum!"));
   }
 
-  blinkStatusLed(ok, manualSync);
   broadcastWeatherPacket(ok, tempC, humPct, manualSync, rtcSeq);
   goToDeepSleep();
 }

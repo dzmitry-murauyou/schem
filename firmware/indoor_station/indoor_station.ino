@@ -75,6 +75,8 @@ static const uint32_t BLE_TIMEOUT_MS         = 180000UL;  // 180 с (согла�
 static const uint32_t SENSOR_PERIOD_MS       = 2000UL;    // опрос AHT20/BMP280 каждые 2 с
 static const uint32_t BLE_SCAN_TIME_S        = 0;         // 0 = непрерывное сканирование BLE без пауз
 static const uint32_t STATS_SAVE_INTERVAL_MS = 600000UL;  // запись min/max статистики в NVS не чаще раз в 10 мин
+static const uint32_t PRESS_STEP_MS          = 300000UL;  // шаг истории барометра (5 мин)
+static const uint8_t  PRESS_HIST_LEN         = 37;        // 36 * 5 мин = 3 часа истории давления
 
 // ============================================================================
 //  2. ПОЛЬЗОВАТЕЛЬСКИЕ ТИПЫ И СТРУКТУРЫ (ОБЪЯВЛЕНЫ ДО ФУНКЦИЙ ДЛЯ ARDUINO IDE)
@@ -146,6 +148,17 @@ struct ButtonTracker {
   uint32_t pressedSinceMs;
   uint32_t lastRepeatMs;
   bool     allowRepeat;
+};
+
+struct ForecastInfo {
+  bool        valid;
+  bool        hasTrend;
+  bool        preliminary;
+  uint16_t    elapsedMin;
+  float       dp3hHpa;
+  char        arrow;
+  const char* code4;
+  const char* desc;
 };
 
 // ============================================================================
@@ -305,11 +318,20 @@ private:
     static const uint8_t bellGlyph[8] = {0x04, 0x0E, 0x0E, 0x0E, 0x1F, 0x00, 0x04, 0x00};
     // \x04: стрелка курсора меню >
     static const uint8_t arrGlyph[8]  = {0x08, 0x0C, 0x0E, 0x0F, 0x0E, 0x0C, 0x08, 0x00};
+    // \x05: тренд давления вверх-вправо (рост)
+    static const uint8_t upTrGlyph[8] = {0x00, 0x0F, 0x03, 0x05, 0x09, 0x10, 0x00, 0x00};
+    // \x06: тренд давления вниз-вправо (падение)
+    static const uint8_t dnTrGlyph[8] = {0x00, 0x10, 0x09, 0x05, 0x03, 0x0F, 0x00, 0x00};
+    // \x07: стабильное давление ->
+    static const uint8_t stTrGlyph[8] = {0x00, 0x04, 0x02, 0x1F, 0x02, 0x04, 0x00, 0x00};
 
     createChar(1, degGlyph);
     createChar(2, bleGlyph);
     createChar(3, bellGlyph);
     createChar(4, arrGlyph);
+    createChar(5, upTrGlyph);
+    createChar(6, dnTrGlyph);
+    createChar(7, stTrGlyph);
   }
 };
 
@@ -768,6 +790,15 @@ uint8_t  i2cSdaPost          = 1;
 uint8_t  i2cSclPost          = 1;
 char     i2cScanList[40]     = "none";
 
+// Буфер барометрической истории (3 часа с шагом 5 минут) для прогноза погоды
+float    pressSmoothHpa                  = NAN;
+float    pressHist[PRESS_HIST_LEN]       = {0};
+uint8_t  pressHistHead                   = 0;
+uint8_t  pressHistCount                  = 0;
+uint32_t pressLastStepMs                 = 0;
+double   pressBinSum                     = 0.0;
+uint16_t pressBinCnt                     = 0;
+
 // ============================================================================
 //  9. BLE-СКАНИРОВАНИЕ (РАСШИФРОВКА ПАКЕТА ОТ УЛИЧНОГО БЛОКА)
 // ============================================================================
@@ -1019,6 +1050,114 @@ static void updateIndoorStats() {
   }
 }
 
+static void recordPressureSample(float pHpa, uint32_t now) {
+  if (isnan(pHpa)) return;
+  if (isnan(pressSmoothHpa)) {
+    pressSmoothHpa = pHpa;
+  } else {
+    pressSmoothHpa = 0.75f * pressSmoothHpa + 0.25f * pHpa;
+  }
+
+  if (pressHistCount == 0) {
+    pressHist[0] = pressSmoothHpa;
+    pressHistHead = 1;
+    pressHistCount = 1;
+    pressLastStepMs = now;
+    pressBinSum = 0.0;
+    pressBinCnt = 0;
+    return;
+  }
+
+  pressBinSum += (double)pHpa;
+  pressBinCnt++;
+
+  if ((now - pressLastStepMs) >= PRESS_STEP_MS) {
+    float avg = (pressBinCnt > 0) ? (float)(pressBinSum / (double)pressBinCnt) : pressSmoothHpa;
+    pressHist[pressHistHead] = avg;
+    pressHistHead = (uint8_t)((pressHistHead + 1) % PRESS_HIST_LEN);
+    if (pressHistCount < PRESS_HIST_LEN) pressHistCount++;
+    pressLastStepMs = now;
+    pressBinSum = 0.0;
+    pressBinCnt = 0;
+  }
+}
+
+static ForecastInfo computeForecast(uint32_t now) {
+  ForecastInfo fc{};
+  if (pressHistCount == 0 || isnan(pressSmoothHpa)) {
+    fc.valid = false;
+    fc.hasTrend = false;
+    fc.preliminary = true;
+    fc.elapsedMin = 0;
+    fc.dp3hHpa = 0.0f;
+    fc.arrow = ' ';
+    fc.code4 = "----";
+    fc.desc = "No BMP280!";
+    return fc;
+  }
+
+  fc.valid = true;
+  uint32_t binMs = now - pressLastStepMs;
+  if (binMs > PRESS_STEP_MS) binMs = PRESS_STEP_MS;
+  float spanMin = (float)(pressHistCount - 1) * 5.0f + (float)binMs / 60000.0f;
+  fc.elapsedMin = (spanMin >= 180.0f) ? 180 : (uint16_t)spanMin;
+
+  if (spanMin < 15.0f) {
+    fc.hasTrend = false;
+    fc.preliminary = true;
+    fc.dp3hHpa = 0.0f;
+    fc.arrow = '\x07';
+    fc.code4 = "WAIT";
+    fc.desc = "Collecting...";
+    return fc;
+  }
+
+  uint8_t oldestIdx = (pressHistCount < PRESS_HIST_LEN) ? 0 : pressHistHead;
+  float rawDelta = pressSmoothHpa - pressHist[oldestIdx];
+  if (spanMin < 60.0f && fabsf(rawDelta) < 0.35f) {
+    fc.dp3hHpa = 0.0f;
+  } else {
+    fc.dp3hHpa = constrain(rawDelta * (180.0f / spanMin), -15.0f, 15.0f);
+  }
+  fc.hasTrend = true;
+  fc.preliminary = (spanMin < 170.0f);
+
+  if (fc.dp3hHpa >= 3.5f) {
+    fc.arrow = '\x05';
+    fc.code4 = "SUN ";
+    fc.desc  = "Clear / Sunny";
+  } else if (fc.dp3hHpa >= 1.3f) {
+    fc.arrow = '\x05';
+    fc.code4 = "FAIR";
+    fc.desc  = "Improving/Fair";
+  } else if (fc.dp3hHpa <= -5.0f) {
+    fc.arrow = '\x06';
+    fc.code4 = "STRM";
+    fc.desc  = "Storm! FastDrop";
+  } else if (fc.dp3hHpa <= -2.8f) {
+    fc.arrow = '\x06';
+    fc.code4 = "RAIN";
+    fc.desc  = "Rain / Bad Wx";
+  } else if (fc.dp3hHpa <= -1.3f) {
+    fc.arrow = '\x06';
+    fc.code4 = "CLDY";
+    fc.desc  = "Cloudy/RainSoon";
+  } else {
+    fc.arrow = '\x07';
+    if (pressSmoothHpa >= 1018.0f) {
+      fc.code4 = "CLR=";
+      fc.desc  = "Steady / Clear";
+    } else if (pressSmoothHpa <= 985.0f) {
+      fc.code4 = "CLD=";
+      fc.desc  = "Steady / Cloudy";
+    } else {
+      fc.code4 = "STAB";
+      fc.desc  = "Steady / No chg";
+    }
+  }
+  return fc;
+}
+
 static void updateOutdoorStats(float outT, float outH) {
   if (isnan(outT) || isnan(outH)) return;
   if (!stats.hasOut || outT < stats.minOutT) { stats.minOutT = outT; statsDirty = true; }
@@ -1221,7 +1360,7 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
         lcd.setBacklight(cfg.backlightOn);
         saveSettings();
       } else if (btn == BTN_DOWN) {
-        mainPage = (uint8_t)((mainPage + 1) % 2);
+        mainPage = (uint8_t)((mainPage + 1) % 3);
       }
       break;
 
@@ -1384,8 +1523,10 @@ static void fmtSignedTemp(char* out, size_t sz, float t) {
 
 static void renderMainScreen(const OutdoorData& od) {
   char r0[21], r1[21], r2[21], r3[21];
+  uint32_t now = millis();
   bool sWarn = false, bWarn = false, lWarn = false;
   checkWarnings(od, sWarn, bWarn, lWarn);
+  ForecastInfo fc = computeForecast(now);
 
   // Строка 0: Время, дата и значок будильника / тревоги
   char icon = alarmActive ? '!' : (cfg.alarmEnabled ? '\x03' : ' ');
@@ -1423,7 +1564,7 @@ static void renderMainScreen(const OutdoorData& od) {
     (void)outValid;
     snprintf(r2, sizeof(r2), "OUT:%s\x01C %s\x02%s", tOutBuf, hOutBuf, bleTag);
 
-    // Строка 3: Статус, давление в гПа и возраст последнего BLE-пакета
+    // Строка 3: Статус, давление (гПа) + барометрический прогноз и возраст BLE-пакета
     if (alarmActive) {
       snprintf(r3, sizeof(r3), "ALARM! Press BACK   ");
     } else if (sWarn) {
@@ -1438,15 +1579,36 @@ static void renderMainScreen(const OutdoorData& od) {
       else                   snprintf(hpaStr, sizeof(hpaStr), "%4.0f", (double)inPressHpa);
 
       if (od.hasPacket) {
-        uint32_t ageS = (millis() - od.lastRxMs) / 1000UL;
+        uint32_t ageS = (now - od.lastRxMs) / 1000UL;
         if (ageS > 999UL) ageS = 999UL;
-        snprintf(r3, sizeof(r3), "P:%shPa  BLE:%3lus", hpaStr, (unsigned long)ageS);
+        snprintf(r3, sizeof(r3), "P:%s%c%s BLE:%3lus",
+                 hpaStr, fc.arrow, fc.code4, (unsigned long)ageS);
       } else {
-        snprintf(r3, sizeof(r3), "P:%shPa  BLE: wait", hpaStr);
+        snprintf(r3, sizeof(r3), "P:%s%c%s BLE:wait",
+                 hpaStr, fc.arrow, fc.code4);
       }
     }
+  } else if (mainPage == 1) {
+    // Страница 2 (кнопка DOWN): подробный барометрический прогноз на 3 часа
+    snprintf(r1, sizeof(r1), "Fcst:%-15s", fc.desc);
+    if (fc.hasTrend) {
+      float dpMm = fc.dp3hHpa * 0.750062f;
+      snprintf(r2, sizeof(r2), "%cdP:%+5.1fmm %+5.1fhPa",
+               fc.preliminary ? '~' : ' ', (double)dpMm, (double)fc.dp3hHpa);
+    } else if (fc.valid) {
+      uint16_t rem = (fc.elapsedMin < 15) ? (uint16_t)(15 - fc.elapsedMin) : 1;
+      snprintf(r2, sizeof(r2), "Wait %2um (%2um/15m)",
+               (unsigned)rem, (unsigned)fc.elapsedMin);
+    } else {
+      snprintf(r2, sizeof(r2), "Sensor BMP280 fault ");
+    }
+    if (isnan(inPressMm)) {
+      snprintf(r3, sizeof(r3), "Now: ---.-mm[DN]=Nxt");
+    } else {
+      snprintf(r3, sizeof(r3), "Now:%5.1fmm [DN]=Nxt", (double)inPressMm);
+    }
   } else {
-    // Дополнительная страница (переключение кнопкой DOWN): комфорт, RSSI, границы
+    // Страница 3 (кнопка DOWN): комфорт, RSSI, статус BLE
     const char* comfort = "OK";
     if (!isnan(inTempC) && !isnan(inHumPct)) {
       if (inTempC < 18.0f) comfort = "COLD";
@@ -1457,7 +1619,7 @@ static void renderMainScreen(const OutdoorData& od) {
     }
     snprintf(r1, sizeof(r1), "Comfort: %-11s", comfort);
     if (od.hasPacket) {
-      uint32_t ageS = (millis() - od.lastRxMs) / 1000UL;
+      uint32_t ageS = (now - od.lastRxMs) / 1000UL;
       snprintf(r2, sizeof(r2), "RSSI:%4ddBm #%3u", od.rssi, od.seq);
       snprintf(r3, sizeof(r3), "Age:%4lus  [DN]=Main", (unsigned long)ageS);
     } else {
@@ -1684,11 +1846,13 @@ static void printDiagReport(uint32_t now, const OutdoorData& od) {
   portENTER_CRITICAL(&bleMux);
   anyCnt = bleAnyCount;
   portEXIT_CRITICAL(&bleMux);
-  Serial.printf("[STAT] up=%lus scr=%u BTN=%d%d%d%d T=%.1f H=%.0f P=%.0fmm BLE_rx=%lu(any=%lu) buzz=%d\n",
+  ForecastInfo fc = computeForecast(now);
+  Serial.printf("[STAT] up=%lus scr=%u BTN=%d%d%d%d T=%.1f H=%.0f P=%.0fmm FCST=%s(%+.2fhPa/3h,%um) BLE_rx=%lu(any=%lu) buzz=%d\n",
                 (unsigned long)(now / 1000UL), (unsigned)screen,
                 digitalRead(PIN_BTN_MENU), digitalRead(PIN_BTN_UP),
                 digitalRead(PIN_BTN_DOWN), digitalRead(PIN_BTN_BACK),
                 (double)inTempC, (double)inHumPct, (double)inPressMm,
+                fc.code4, (double)fc.dp3hHpa, (unsigned)fc.elapsedMin,
                 (unsigned long)bleRxCount, (unsigned long)anyCnt,
                 (int)(buzzerToneActive || alarmActive || diagTestRunning));
 }
@@ -1768,6 +1932,7 @@ void setup() {
   float bmpT = NAN;
   bmp280.read(bmpT, inPressHpa, inPressMm);
   if (isnan(inTempC) && !isnan(bmpT)) inTempC = bmpT;
+  recordPressureSample(inPressHpa, millis());
   updateIndoorStats();
 
   lcd.printLine(2, " Init BLE radio...  ");
@@ -1858,6 +2023,7 @@ void loop() {
       float bmpT = NAN;
       bmp280.read(bmpT, inPressHpa, inPressMm);
       if (isnan(inTempC) && !isnan(bmpT)) inTempC = bmpT;
+      recordPressureSample(inPressHpa, now);
       updateIndoorStats();
     }
   } else if ((now - lastSensorStartMs) >= SENSOR_PERIOD_MS) {
@@ -1866,6 +2032,7 @@ void loop() {
       float bmpT = NAN;
       bmp280.read(bmpT, inPressHpa, inPressMm);
       if (!isnan(bmpT)) inTempC = bmpT;
+      recordPressureSample(inPressHpa, now);
       updateIndoorStats();
     }
   }

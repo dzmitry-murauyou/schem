@@ -15,6 +15,9 @@
  *    - Кнопка синхронизации SB5 (принудительная отправка пакета):
  *        * Один контакт -> GPIO33 + внешний подтягивающий резистор 10 кОм на 3V3
  *        * Второй контакт -> GND
+ *    - Индикация передачи пакета:
+ *        * Встроенный синий светодиод на плате ESP32 DevKit V1 (GPIO2, активный HIGH)
+ *          мигает серией вспышек во время активного окна BLE-вещания.
  *    - Питание:
  *        * 3 x AAA (4,5 В) -> "+" на VIN, "-" на GND (при прошивке по USB батарейки отключать!)
  *        * Li-Ion 1x18650 напрямую на 3V3 НЕ ПОДКЛЮЧАТЬ (4,2 В спалит ESP32!).
@@ -41,6 +44,7 @@
 //  1. НАСТРОЙКИ ПИТАНИЯ, ИНТЕРВАЛА И ПИНОВ
 // ============================================================================
 static const uint8_t  PIN_DHT_DATA       = 4;    // GPIO4  (DHT22 DATA + 4,7 кОм к 3V3)
+static const uint8_t  PIN_BOARD_LED      = 2;    // GPIO2  (встроенный синий светодиод платы, активный HIGH)
 static const uint8_t  PIN_SYNC_BTN       = 33;   // GPIO33 (SB5 на GND + 10 кОм к 3V3, RTC EXT0)
 
 static const uint32_t SLEEP_INTERVAL_S   = 60;   // период отправки данных в секундах (по проекту 60 с)
@@ -323,7 +327,21 @@ static void broadcastWeatherPacket(bool sensorOk, float tempC, float humPct, boo
                 (int)eCfg, advRawStatus, (int)eStart, advStartStatus,
                 (unsigned long)BLE_ADV_WINDOW_MS);
 
-  delay(BLE_ADV_WINDOW_MS);
+  // Мигаем вторым (синим) встроенным светодиодом ESP32 (GPIO2) во время отправки пакета
+  pinMode(PIN_BOARD_LED, OUTPUT);
+  const uint32_t halfPeriodMs = 150UL;
+  uint32_t advStartMs = millis();
+  bool ledOn = true;
+  digitalWrite(PIN_BOARD_LED, HIGH);
+  while ((uint32_t)(millis() - advStartMs) < BLE_ADV_WINDOW_MS) {
+    uint32_t remMs = BLE_ADV_WINDOW_MS - (uint32_t)(millis() - advStartMs);
+    uint32_t stepMs = (remMs < halfPeriodMs) ? remMs : halfPeriodMs;
+    if (stepMs > 0) delay(stepMs);
+    ledOn = !ledOn;
+    digitalWrite(PIN_BOARD_LED, ledOn ? HIGH : LOW);
+  }
+  digitalWrite(PIN_BOARD_LED, LOW);
+
   esp_ble_gap_stop_advertising();
   delay(50);
   BLEDevice::setCustomGapHandler(nullptr);
@@ -342,7 +360,9 @@ static void goToDeepSleep() {
   }
   delay(20);
 
-  // Отключаем вывод датчика перед сном (убираем паразитный ток через подтяжку DHT22)
+  // Отключаем вывод датчика и синий светодиод (strapping GPIO2) перед сном
+  digitalWrite(PIN_BOARD_LED, LOW);
+  pinMode(PIN_BOARD_LED, INPUT);
   pinMode(PIN_DHT_DATA, INPUT);
 
   // Настраиваем пробуждение по таймеру и по нажатию SB5 (LOW на GPIO33)

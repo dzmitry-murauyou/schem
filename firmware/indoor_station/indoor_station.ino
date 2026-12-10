@@ -67,6 +67,14 @@ static const uint8_t PIN_LED_GREEN = 26;  // HL2 (на плате физичес
 static const uint8_t PIN_LED_BLUE  = 33;  // HL3 (на плате физически синий)
 static const uint8_t PIN_BUZZER    = 18;  // HA1
 
+// Каналы аппаратного ШИМ (LEDC) для плавной регулировки яркости светодиодов (таймеры 2 и 3,
+// не пересекаются с таймером 0/каналом 0, который по умолчанию использует tone() для зуммера)
+static const uint32_t LED_PWM_FREQ_HZ = 5000UL;
+static const uint8_t  LED_PWM_RES_BIT = 8;
+static const uint8_t  LED_CH_RED      = 4;
+static const uint8_t  LED_CH_GREEN    = 5;
+static const uint8_t  LED_CH_BLUE     = 6;
+
 static const uint8_t PIN_BTN_MENU  = 27;  // SB1
 static const uint8_t PIN_BTN_UP    = 14;  // SB2
 static const uint8_t PIN_BTN_DOWN  = 13;  // SB3
@@ -121,6 +129,7 @@ struct Settings {
   int16_t altitudeM;        // высота над уровнем моря в м (0..3000)
   bool    hourChime;        // дневной мягкий сигнал начала часа
   bool    autoPage;         // автоперелистывание страниц главного экрана
+  uint8_t ledBrightPct;     // программная яркость светодиодов HL1..HL3 в % (5..100)
 };
 
 struct Stats {
@@ -201,18 +210,6 @@ struct VentInfo {
 struct OutTempSample {
   uint32_t ms;
   float    tempC;
-};
-
-struct BioInfo {
-  bool        hasOutBio;
-  bool        fogRisk;
-  bool        hasOutTrend;
-  float       outFeelsLikeC;
-  float       inFeelsLikeC;
-  float       outDewC;
-  float       outTrendCPerHr;
-  float       ioDeltaC;
-  const char* cloth7;
 };
 
 // ============================================================================
@@ -860,6 +857,7 @@ bool     diagTestRunning     = false;
 uint8_t  diagTestPhase       = 0;
 uint32_t diagTestStartMs     = 0;
 uint32_t blueLedPulseUntilMs = 0;
+uint32_t ledPreviewUntilMs   = 0;
 uint32_t lastSensorStartMs   = 0;
 uint32_t lastStatsSaveMs     = 0;
 bool     statsDirty          = false;
@@ -1124,6 +1122,7 @@ static void saveSettings() {
   prefs.putShort("alt_m",   cfg.altitudeM);
   prefs.putBool("chime",    cfg.hourChime);
   prefs.putBool("autopg",   cfg.autoPage);
+  prefs.putUChar("led_pct", cfg.ledBrightPct);
   prefs.end();
 }
 
@@ -1156,6 +1155,7 @@ static void loadNvs() {
   cfg.altitudeM        = (int16_t)constrain((int)prefs.getShort("alt_m", 0), 0, 3000);
   cfg.hourChime        = prefs.getBool("chime", false);
   cfg.autoPage         = prefs.getBool("autopg", false);
+  cfg.ledBrightPct     = (uint8_t)constrain((int)prefs.getUChar("led_pct", 25), 5, 100);
   if (cfg.nightStartHour > 23) cfg.nightStartHour = 23;
   if (cfg.nightEndHour   > 23) cfg.nightEndHour   = 7;
 
@@ -1537,63 +1537,20 @@ static void recordOutdoorTempSample(float tempC, uint32_t now) {
   if (outHistCount < OUT_HIST_LEN) outHistCount++;
 }
 
-static float calcFeelsLikeC(float tempC, float humPct, float windMs) {
-  if (isnan(tempC) || isnan(humPct)) return tempC;
-  float h = constrain(humPct, 1.0f, 100.0f);
-  if (tempC >= 26.7f && h >= 40.0f) {
-    // NOAA Rothfusz Heat Index (формула в Фаренгейтах с переводом в °C)
-    float tf = tempC * 1.8f + 32.0f;
-    float hi = -42.379f
-               + 2.04901523f * tf
-               + 10.14333127f * h
-               - 0.22475541f * tf * h
-               - 0.00683783f * tf * tf
-               - 0.05481717f * h * h
-               + 0.00122874f * tf * tf * h
-               + 0.00085282f * tf * h * h
-               - 0.00000199f * tf * tf * h * h;
-    return (hi - 32.0f) / 1.8f;
+static char calcOutdoorTrendArrow(const OutdoorData& od, bool bleTimeout, uint32_t now) {
+  if (!od.hasPacket || od.sensorError || bleTimeout || outHistCount == 0) {
+    return ' ';
   }
-  // Steadman Apparent Temperature с учётом влажности (упругость водяного пара e, гПа)
-  float e = (h / 100.0f) * 6.105f * expf((17.27f * tempC) / (237.7f + tempC));
-  return tempC + 0.33f * e - 0.70f * windMs - 4.00f;
-}
-
-static BioInfo computeBioInfo(const OutdoorData& od, bool bleTimeout, uint32_t now) {
-  BioInfo bi{};
-  bi.inFeelsLikeC = calcFeelsLikeC(inTempC, inHumPct, 0.0f);
-  bi.hasOutBio = od.hasPacket && !od.sensorError && !bleTimeout;
-  bi.cloth7 = "WAIT   ";
-  if (!bi.hasOutBio) {
-    bi.outFeelsLikeC = NAN;
-    bi.outDewC = NAN;
-    bi.ioDeltaC = NAN;
-    return bi;
+  uint8_t oldestIdx = (outHistCount < OUT_HIST_LEN) ? 0 : outHistHead;
+  uint32_t spanMs = now - outTempHist[oldestIdx].ms;
+  if (spanMs < 900000UL) {  // стрелка появляется после накопления >= 15 минут истории
+    return ' ';
   }
-
-  bi.outFeelsLikeC = calcFeelsLikeC(od.tempC, od.humPct, 0.7f);
-  bi.outDewC = calcDewPointC(od.tempC, od.humPct);
-  bi.fogRisk = !isnan(bi.outDewC) && ((od.tempC - bi.outDewC) <= 2.5f) &&
-               (od.humPct >= 82.0f) && (od.tempC > -5.0f);
-  bi.ioDeltaC = isnan(inTempC) ? NAN : (inTempC - od.tempC);
-
-  if (bi.outFeelsLikeC >= 26.0f)      bi.cloth7 = "HOT!HYD";
-  else if (bi.outFeelsLikeC >= 20.0f) bi.cloth7 = "TEE/SHT";
-  else if (bi.outFeelsLikeC >= 13.0f) bi.cloth7 = "L.JACKT";
-  else if (bi.outFeelsLikeC >= 5.0f)  bi.cloth7 = "COAT   ";
-  else if (bi.outFeelsLikeC >= -5.0f) bi.cloth7 = "WARM!  ";
-  else                                bi.cloth7 = "FROST! ";
-
-  if (outHistCount > 0) {
-    uint8_t oldestIdx = (outHistCount < OUT_HIST_LEN) ? 0 : outHistHead;
-    uint32_t spanMs = now - outTempHist[oldestIdx].ms;
-    if (spanMs >= 900000UL) {  // от 15 минут истории
-      float spanHr = (float)spanMs / 3600000.0f;
-      bi.outTrendCPerHr = constrain((od.tempC - outTempHist[oldestIdx].tempC) / spanHr, -15.0f, 15.0f);
-      bi.hasOutTrend = true;
-    }
-  }
-  return bi;
+  float delta = od.tempC - outTempHist[oldestIdx].tempC;
+  float rate  = delta / ((float)spanMs / 3600000.0f);
+  if (delta >= 0.3f && rate >= 0.5f)  return '\x05';  // рост температуры ↗
+  if (delta <= -0.3f && rate <= -0.5f) return '\x06'; // падение температуры ↘
+  return '\x07';                                      // стабильно →
 }
 
 static void updateOutdoorStats(float outT, float outH) {
@@ -1621,8 +1578,59 @@ static void checkWarnings(const OutdoorData& od, bool& outSensorWarn, bool& outB
 }
 
 // ============================================================================
-//  13. УПРАВЛЕНИЕ СВЕТОДИОДАМИ HL1–HL3 И ЗУММЕРОМ HA1
+//  13. УПРАВЛЕНИЕ СВЕТОДИОДАМИ HL1–HL3 (ШИМ LEDC) И ЗУММЕРОМ HA1
 // ============================================================================
+static uint8_t ledDutyFromPct(uint8_t pct) {
+  uint8_t p = (uint8_t)constrain((int)pct, 0, 100);
+  if (p == 0) return 0;
+  // Квадратичная гамма-коррекция под восприятие человеческого глаза (5%..100% -> 3..255)
+  uint16_t d = (uint16_t)(((uint32_t)p * (uint32_t)p * 255UL + 5000UL) / 10000UL);
+  if (d < 3U) d = 3U;
+  if (d > 255U) d = 255U;
+  return (uint8_t)d;
+}
+
+static void ledPwmWrite(uint8_t pin, uint8_t ch, uint8_t duty) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  (void)ch;
+  ledcWrite(pin, duty);
+#else
+  (void)pin;
+  ledcWrite(ch, duty);
+#endif
+}
+
+static void setStatusLed(uint8_t pin, uint8_t ch, bool on, uint8_t maxPct = 100) {
+  if (!on) {
+    ledPwmWrite(pin, ch, 0);
+    return;
+  }
+  uint8_t pct = (cfg.ledBrightPct < maxPct) ? cfg.ledBrightPct : maxPct;
+  ledPwmWrite(pin, ch, ledDutyFromPct(pct));
+}
+
+static void allStatusLedsOff() {
+  ledPwmWrite(PIN_LED_RED,   LED_CH_RED,   0);
+  ledPwmWrite(PIN_LED_GREEN, LED_CH_GREEN, 0);
+  ledPwmWrite(PIN_LED_BLUE,  LED_CH_BLUE,  0);
+}
+
+static void ledPwmInit() {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcAttachChannel(PIN_LED_RED,   LED_PWM_FREQ_HZ, LED_PWM_RES_BIT, LED_CH_RED);
+  ledcAttachChannel(PIN_LED_GREEN, LED_PWM_FREQ_HZ, LED_PWM_RES_BIT, LED_CH_GREEN);
+  ledcAttachChannel(PIN_LED_BLUE,  LED_PWM_FREQ_HZ, LED_PWM_RES_BIT, LED_CH_BLUE);
+#else
+  ledcSetup(LED_CH_RED,   LED_PWM_FREQ_HZ, LED_PWM_RES_BIT);
+  ledcSetup(LED_CH_GREEN, LED_PWM_FREQ_HZ, LED_PWM_RES_BIT);
+  ledcSetup(LED_CH_BLUE,  LED_PWM_FREQ_HZ, LED_PWM_RES_BIT);
+  ledcAttachPin(PIN_LED_RED,   LED_CH_RED);
+  ledcAttachPin(PIN_LED_GREEN, LED_CH_GREEN);
+  ledcAttachPin(PIN_LED_BLUE,  LED_CH_BLUE);
+#endif
+  allStatusLedsOff();
+}
+
 static void updateIndicatorsAndAlarm(const OutdoorData& od) {
   uint32_t now = millis();
 
@@ -1633,9 +1641,9 @@ static void updateIndicatorsAndAlarm(const OutdoorData& od) {
       if (diagTestPhase != 1) {
         diagTestPhase = 1;
         stopBuzzerHard();
-        digitalWrite(PIN_LED_GREEN, HIGH);
-        digitalWrite(PIN_LED_BLUE,  LOW);
-        digitalWrite(PIN_LED_RED,   LOW);
+        setStatusLed(PIN_LED_GREEN, LED_CH_GREEN, true);
+        setStatusLed(PIN_LED_BLUE,  LED_CH_BLUE,  false);
+        setStatusLed(PIN_LED_RED,   LED_CH_RED,   false);
         lcd.printLine(0, "== TEST MODE 1/4 ===");
         lcd.printLine(1, " LED: GREEN (GPIO26)");
         lcd.printLine(2, " Sound: 880 Hz      ");
@@ -1647,9 +1655,9 @@ static void updateIndicatorsAndAlarm(const OutdoorData& od) {
       if (diagTestPhase != 2) {
         diagTestPhase = 2;
         stopBuzzerHard();
-        digitalWrite(PIN_LED_GREEN, LOW);
-        digitalWrite(PIN_LED_BLUE,  HIGH);
-        digitalWrite(PIN_LED_RED,   LOW);
+        setStatusLed(PIN_LED_GREEN, LED_CH_GREEN, false);
+        setStatusLed(PIN_LED_BLUE,  LED_CH_BLUE,  true);
+        setStatusLed(PIN_LED_RED,   LED_CH_RED,   false);
         lcd.printLine(0, "== TEST MODE 2/4 ===");
         lcd.printLine(1, " LED: BLUE  (GPIO33)");
         lcd.printLine(2, " Sound: 1175 Hz     ");
@@ -1661,9 +1669,9 @@ static void updateIndicatorsAndAlarm(const OutdoorData& od) {
       if (diagTestPhase != 3) {
         diagTestPhase = 3;
         stopBuzzerHard();
-        digitalWrite(PIN_LED_GREEN, LOW);
-        digitalWrite(PIN_LED_BLUE,  LOW);
-        digitalWrite(PIN_LED_RED,   HIGH);
+        setStatusLed(PIN_LED_GREEN, LED_CH_GREEN, false);
+        setStatusLed(PIN_LED_BLUE,  LED_CH_BLUE,  false);
+        setStatusLed(PIN_LED_RED,   LED_CH_RED,   true);
         lcd.printLine(0, "== TEST MODE 3/4 ===");
         lcd.printLine(1, " LED: RED   (GPIO25)");
         lcd.printLine(2, " Sound: 1480 Hz     ");
@@ -1675,15 +1683,13 @@ static void updateIndicatorsAndAlarm(const OutdoorData& od) {
       if (diagTestPhase != 4) {
         diagTestPhase = 4;
         stopBuzzerHard();
-        digitalWrite(PIN_LED_GREEN, HIGH);
-        digitalWrite(PIN_LED_BLUE,  HIGH);
-        digitalWrite(PIN_LED_RED,   HIGH);
+        setStatusLed(PIN_LED_GREEN, LED_CH_GREEN, true);
+        setStatusLed(PIN_LED_BLUE,  LED_CH_BLUE,  true);
+        setStatusLed(PIN_LED_RED,   LED_CH_RED,   true);
         lcd.fillTestPattern();
       }
     } else {
-      digitalWrite(PIN_LED_GREEN, LOW);
-      digitalWrite(PIN_LED_BLUE,  LOW);
-      digitalWrite(PIN_LED_RED,   LOW);
+      allStatusLedsOff();
       stopBuzzerHard();
       diagTestPhase = 0;
       diagTestRunning = false;
@@ -1726,7 +1732,7 @@ static void updateIndicatorsAndAlarm(const OutdoorData& od) {
     uint32_t ringEl = now - alarmStartedMs;
     uint32_t periodMs = (ringEl < 15000UL) ? 1800UL : ((ringEl < 35000UL) ? 1000UL : 650UL);
     uint32_t ph = ringEl % periodMs;
-    digitalWrite(PIN_LED_RED, (ph < 400UL) ? HIGH : LOW);
+    setStatusLed(PIN_LED_RED, LED_CH_RED, (ph < 400UL), isNightTimeNow() ? 25 : 100);
     if (ringEl < 15000UL) {
       if (ph < 140UL) {
         if (alarmToneStep != 1) {
@@ -1815,12 +1821,16 @@ static void updateIndicatorsAndAlarm(const OutdoorData& od) {
     }
   }
 
+  bool previewOn = (ledPreviewUntilMs != 0) && ((int32_t)(ledPreviewUntilMs - now) > 0);
+  if (!previewOn) ledPreviewUntilMs = 0;
+
   // Зелёный (GPIO26): короткая вспышка раз в 2 с как индикатор нормальной работы (отключается ночью)
-  bool greenOn = !nightNow && ((now % 2000UL) < 80UL);
-  digitalWrite(PIN_LED_GREEN, greenOn ? HIGH : LOW);
+  bool greenOn = previewOn || (!nightNow && ((now % 2000UL) < 80UL));
+  setStatusLed(PIN_LED_GREEN, LED_CH_GREEN, greenOn);
 
   // Синий (GPIO33): импульс 250 мс при каждом новом BLE-пакете (отключается ночью)
-  digitalWrite(PIN_LED_BLUE, (!nightNow && (now < blueLedPulseUntilMs)) ? HIGH : LOW);
+  bool blueOn = previewOn || (!nightNow && (now < blueLedPulseUntilMs));
+  setStatusLed(PIN_LED_BLUE, LED_CH_BLUE, blueOn);
 
   // Красный (GPIO25): ошибка датчиков / потеря BLE > 180 с / выход за пороги / шторм (если нет будильника)
   ForecastInfo fc = computeForecast(now);
@@ -1838,12 +1848,13 @@ static void updateIndicatorsAndAlarm(const OutdoorData& od) {
   if (!alarmActive) {
     bool sWarn = false, bWarn = false, lWarn = false;
     checkWarnings(od, sWarn, bWarn, lWarn);
+    uint8_t nightCap = nightNow ? 25 : 100;
     if (sWarn || bWarn) {
-      digitalWrite(PIN_LED_RED, HIGH);
+      setStatusLed(PIN_LED_RED, LED_CH_RED, true, nightCap);
     } else if (lWarn || fc.stormWarn) {
-      digitalWrite(PIN_LED_RED, ((now / 500UL) % 2) == 0 ? HIGH : LOW);
+      setStatusLed(PIN_LED_RED, LED_CH_RED, ((now / 500UL) % 2) == 0, nightCap);
     } else {
-      digitalWrite(PIN_LED_RED, LOW);
+      setStatusLed(PIN_LED_RED, LED_CH_RED, false);
     }
   }
 }
@@ -1904,15 +1915,15 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
           saveSettings();
         }
       } else if (btn == BTN_DOWN) {
-        mainPage = (uint8_t)((mainPage + 1) % 5);
+        mainPage = (uint8_t)((mainPage + 1) % 4);
       }
       break;
 
     case SCR_MENU:
       if (btn == BTN_UP) {
-        menuIdx = (menuIdx == 0) ? 9 : (uint8_t)(menuIdx - 1);
+        menuIdx = (menuIdx == 0) ? 10 : (uint8_t)(menuIdx - 1);
       } else if (btn == BTN_DOWN) {
-        menuIdx = (uint8_t)((menuIdx + 1) % 10);
+        menuIdx = (uint8_t)((menuIdx + 1) % 11);
       } else if (btn == BTN_BACK) {
         screen = SCR_MAIN;
       } else if (btn == BTN_MENU) {
@@ -1944,6 +1955,18 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
           cfg.autoPage = !cfg.autoPage;
           lastAutoPageMs = millis();
           saveSettings();
+        } else if (menuIdx == 10) {
+          static const uint8_t kSteps[5] = {5, 15, 25, 50, 100};
+          uint8_t nextPct = kSteps[0];
+          for (uint8_t k = 0; k < 5; ++k) {
+            if (cfg.ledBrightPct < kSteps[k]) {
+              nextPct = kSteps[k];
+              break;
+            }
+          }
+          cfg.ledBrightPct = nextPct;
+          saveSettings();
+          ledPreviewUntilMs = millis() + 800UL;
         }
       }
       break;
@@ -2086,9 +2109,7 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
           diagTestRunning = false;
           diagTestPhase = 0;
           stopBuzzerHard();
-          digitalWrite(PIN_LED_GREEN, LOW);
-          digitalWrite(PIN_LED_BLUE,  LOW);
-          digitalWrite(PIN_LED_RED,   LOW);
+          allStatusLedsOff();
         }
         screen = SCR_MENU;
       } else if (btn == BTN_UP) {
@@ -2129,7 +2150,7 @@ static void renderMainScreen(const OutdoorData& od) {
   checkWarnings(od, sWarn, bWarn, lWarn);
   ForecastInfo fc = computeForecast(now);
   VentInfo vi = computeVentInfo(od, bWarn);
-  BioInfo bi = computeBioInfo(od, bWarn, now);
+  char outArrow = calcOutdoorTrendArrow(od, bWarn, now);
   bool nightNow = isNightTimeNow();
 
   // Строка 0: Время, дата и значок будильника / отсрочки (Z) / ночного режима / тревоги
@@ -2156,15 +2177,19 @@ static void renderMainScreen(const OutdoorData& od) {
 
     snprintf(r1, sizeof(r1), "IN:%s\x01" "C %s%s", tInBuf, hInBuf, pBuf);
 
-    // Строка 2: Наружная температура, влажность и статус BLE
+    // Строка 2: Наружная температура (со стрелкой тренда возле показания), влажность и статус BLE
     char tOutBuf[8];
     fmtSignedTemp(tOutBuf, sizeof(tOutBuf), (od.hasPacket && !od.sensorError) ? od.tempC : NAN);
     char hOutBuf[5];
     if (!od.hasPacket || od.sensorError) snprintf(hOutBuf, sizeof(hOutBuf), "--%%");
     else                                 snprintf(hOutBuf, sizeof(hOutBuf), "%2.0f%%", (double)od.humPct);
 
-    const char* bleTag = (!od.hasPacket) ? "WAIT" : (od.sensorError ? "ERR!" : (bWarn ? "OLD!" : " OK "));
-    snprintf(r2, sizeof(r2), "OUT:%s\x01" "C %s\x02%s", tOutBuf, hOutBuf, bleTag);
+    if (outArrow != ' ') {
+      snprintf(r2, sizeof(r2), "OUT:%s\x01" "C%c %s\x02OK ", tOutBuf, outArrow, hOutBuf);
+    } else {
+      const char* bleTag = (!od.hasPacket) ? "WAIT" : (od.sensorError ? "ERR!" : (bWarn ? "OLD!" : " OK "));
+      snprintf(r2, sizeof(r2), "OUT:%s\x01" "C %s\x02%s", tOutBuf, hOutBuf, bleTag);
+    }
 
     // Строка 3: Аварии / чередующееся предупреждение шторма и заморозков / давление + прогноз + BLE
     bool showWeatherAlert = ((now / 3000UL) % 2) == 1 && (fc.stormWarn || vi.frostWarn);
@@ -2306,7 +2331,7 @@ static void renderMainScreen(const OutdoorData& od) {
       float dpWin = (nPts >= 2) ? (pts[nPts - 1] - pts[0]) : 0.0f;
       snprintf(r3, sizeof(r3), "dP:%+5.1fmm  [DN]=Nxt", (double)dpWin);
     }
-  } else if (mainPage == 3) {
+  } else {
     // Страница 4 (кнопка DOWN): точка росы, конденсат, совет по проветриванию, заморозки и BLE
     if (vi.hasInDew) {
       if (vi.condenseRisk) {
@@ -2330,32 +2355,9 @@ static void renderMainScreen(const OutdoorData& od) {
     }
 
     if (od.hasPacket) {
-      snprintf(r3, sizeof(r3), "BLE:%4ddBm [DN]=Nxt", od.rssi);
+      snprintf(r3, sizeof(r3), "BLE:%4ddBm [DN]=End", od.rssi);
     } else {
-      snprintf(r3, sizeof(r3), "BLE:no sig [DN]=Nxt ");
-    }
-  } else {
-    // Страница 5 (кнопка DOWN): ощущаемая температура, одежда, риск тумана, тренд улицы
-    if (bi.hasOutBio) {
-      snprintf(r1, sizeof(r1), "Feel:%+5.1f\x01" "C %-7s", (double)bi.outFeelsLikeC, bi.cloth7);
-      if (bi.fogRisk) {
-        snprintf(r2, sizeof(r2), "FOG! OutTd:%+5.1f\x01" "C  ", (double)bi.outDewC);
-      } else if (bi.hasOutTrend) {
-        float dT = isnan(bi.ioDeltaC) ? 0.0f : constrain(fabsf(bi.ioDeltaC), 0.0f, 99.0f);
-        snprintf(r2, sizeof(r2), "OutTr:%+5.1f\x01 dT:%2.0f\x01", (double)bi.outTrendCPerHr, (double)dT);
-      } else {
-        float dT = isnan(bi.ioDeltaC) ? 0.0f : constrain(fabsf(bi.ioDeltaC), 0.0f, 99.0f);
-        snprintf(r2, sizeof(r2), "OutTd:%+5.1f\x01 dT:%2.0f\x01", (double)bi.outDewC, (double)dT);
-      }
-    } else {
-      snprintf(r1, sizeof(r1), "Feel: --.-" "\x01" "C NO BLE ");
-      snprintf(r2, sizeof(r2), "OutTrend: wait BLE  ");
-    }
-
-    if (!isnan(bi.inFeelsLikeC)) {
-      snprintf(r3, sizeof(r3), "InAT:%+5.1f\x01" "C [DN]End", (double)bi.inFeelsLikeC);
-    } else {
-      snprintf(r3, sizeof(r3), "InAT: --.-" "\x01" "C [DN]End");
+      snprintf(r3, sizeof(r3), "BLE:no sig [DN]=End ");
     }
   }
 
@@ -2366,7 +2368,7 @@ static void renderMainScreen(const OutdoorData& od) {
 }
 
 static void renderMenuScreen() {
-  static const char* items[10] = {
+  static const char* items[11] = {
     "Set Time & Date",
     "Alarm Settings",
     "Alert Limits",
@@ -2376,16 +2378,17 @@ static void renderMenuScreen() {
     "Diagnostics",
     "Key Sound",
     "Hour Chime",
-    "Auto-Page"
+    "Auto-Page",
+    "LED Bright"
   };
 
   lcd.printLine(0, "=== MAIN MENU ======");
   uint8_t top = (menuIdx >= 3) ? (uint8_t)(menuIdx - 2) : 0;
-  if (top > 7) top = 7;
+  if (top > 8) top = 8;
   for (uint8_t row = 1; row < 4; ++row) {
     uint8_t idx = (uint8_t)(top + row - 1);
     char line[21];
-    if (idx < 10) {
+    if (idx < 11) {
       char mark = (idx == menuIdx) ? '\x04' : ' ';
       if (idx == 7) {
         snprintf(line, sizeof(line), "%c8.Key Sound: %s", mark, cfg.keyBeep ? "ON " : "OFF");
@@ -2393,6 +2396,8 @@ static void renderMenuScreen() {
         snprintf(line, sizeof(line), "%c9.Hour Chime:%s", mark, cfg.hourChime ? "ON " : "OFF");
       } else if (idx == 9) {
         snprintf(line, sizeof(line), "%c10.Auto-Page:%s", mark, cfg.autoPage ? "ON " : "OFF");
+      } else if (idx == 10) {
+        snprintf(line, sizeof(line), "%c11.LED Brt: %3u%%", mark, (unsigned)cfg.ledBrightPct);
       } else {
         snprintf(line, sizeof(line), "%c%u.%s", mark, idx + 1, items[idx]);
       }
@@ -2639,14 +2644,14 @@ static void printDiagReport(uint32_t now, const OutdoorData& od) {
   checkWarnings(od, sWarn, bWarn, lWarn);
   ForecastInfo fc = computeForecast(now);
   VentInfo vi = computeVentInfo(od, bWarn);
-  Serial.printf("[STAT] up=%lus scr=%u BTN=%d%d%d%d T=%.1f H=%.0f P=%.0fmm FCST=%s(%+.2fhPa,%um) Td=%.1f V=%s N=%d Chm=%d Auto=%d BLE_rx=%lu(lost=%lu,any=%lu,gap=%lu,st=%d/%d) buzz=%d\n",
+  Serial.printf("[STAT] up=%lus scr=%u BTN=%d%d%d%d T=%.1f H=%.0f P=%.0fmm FCST=%s(%+.2fhPa,%um) Td=%.1f V=%s N=%d Chm=%d Auto=%d LED=%u%% BLE_rx=%lu(lost=%lu,any=%lu,gap=%lu,st=%d/%d) buzz=%d\n",
                 (unsigned long)(now / 1000UL), (unsigned)screen,
                 digitalRead(PIN_BTN_MENU), digitalRead(PIN_BTN_UP),
                 digitalRead(PIN_BTN_DOWN), digitalRead(PIN_BTN_BACK),
                 (double)inTempC, (double)inHumPct, (double)inPressMm,
                 fc.code4, (double)fc.dp3hHpa, (unsigned)fc.elapsedMin,
                 (double)vi.dewInC, vi.advice8, (int)isNightTimeNow(),
-                (int)cfg.hourChime, (int)cfg.autoPage,
+                (int)cfg.hourChime, (int)cfg.autoPage, (unsigned)cfg.ledBrightPct,
                 (unsigned long)bleRxCount, (unsigned long)lostCnt, (unsigned long)anyCnt, (unsigned long)gapCnt,
                 bleGapParamStatus, bleGapStartStatus,
                 (int)(buzzerToneActive || alarmActive || diagTestRunning));
@@ -2661,14 +2666,9 @@ void setup() {
   Serial.println();
   Serial.println(F("\n[METEO-IN] Starting Indoor Weather Station..."));
 
-  pinMode(PIN_LED_GREEN, OUTPUT);
-  pinMode(PIN_LED_BLUE,  OUTPUT);
-  pinMode(PIN_LED_RED,   OUTPUT);
-  pinMode(PIN_BUZZER,    OUTPUT);
-  digitalWrite(PIN_LED_GREEN, LOW);
-  digitalWrite(PIN_LED_BLUE,  LOW);
-  digitalWrite(PIN_LED_RED,   LOW);
-  digitalWrite(PIN_BUZZER,    LOW);
+  ledPwmInit();
+  pinMode(PIN_BUZZER, OUTPUT);
+  digitalWrite(PIN_BUZZER, LOW);
 
   pinMode(PIN_BTN_MENU, INPUT_PULLUP);
   pinMode(PIN_BTN_UP,   INPUT_PULLUP);
@@ -2909,7 +2909,7 @@ void loop() {
       (now - lastUserActionMs) >= AUTO_PAGE_PAUSE_MS &&
       (now - lastAutoPageMs) >= AUTO_PAGE_INTERVAL_MS) {
     lastAutoPageMs = now;
-    mainPage = (uint8_t)((mainPage + 1) % 5);
+    mainPage = (uint8_t)((mainPage + 1) % 4);
   }
 
   // 6. Периодический отчёт диагностики в Serial (через 1.5 с после старта, далее раз в 5 с)

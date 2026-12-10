@@ -44,7 +44,7 @@ static const uint8_t  PIN_DHT_DATA       = 4;    // GPIO4  (DHT22 DATA + 4,7 к�
 static const uint8_t  PIN_SYNC_BTN       = 33;   // GPIO33 (SB5 на GND + 10 кОм к 3V3, RTC EXT0)
 
 static const uint32_t SLEEP_INTERVAL_S   = 60;   // период отправки данных в секундах (по проекту 60 с)
-static const uint32_t BLE_ADV_WINDOW_MS  = 1000; // длительность BLE-вещания за 1 цикл, мс
+static const uint32_t BLE_ADV_WINDOW_MS  = 1800; // длительность BLE-вещания за 1 цикл, мс
 
 // ============================================================================
 //  2. СОХРАНЯЕМЫЕ В RTC-ПАМЯТИ ДАННЫЕ (НЕ СТИРАЮТСЯ В DEEP SLEEP)
@@ -270,8 +270,9 @@ static void broadcastWeatherPacket(bool sensorOk, float tempC, float humPct, boo
 
   BLEDevice::init("METEO-OUT");
   BLEDevice::setCustomGapHandler(onOutdoorGapEvent);
-  BLEDevice::setPower(ESP_PWR_LVL_P9);  // максимальная дальность (+9 дБм)
-  delay(50);
+  BLEDevice::setPower(ESP_PWR_LVL_P9, ESP_BLE_PWR_TYPE_DEFAULT);  // максимальная дальность (+9 дБм)
+  BLEDevice::setPower(ESP_PWR_LVL_P9, ESP_BLE_PWR_TYPE_ADV);
+  delay(60);
 
   advRawDone = false;
   advRawStatus = -1;
@@ -280,11 +281,21 @@ static void broadcastWeatherPacket(bool sensorOk, float tempC, float humPct, boo
   while (!advRawDone && (millis() - tWait) < 500UL) {
     delay(5);
   }
+  if (eCfg != ESP_OK || !advRawDone || advRawStatus != 0) {
+    delay(60);
+    advRawDone = false;
+    advRawStatus = -1;
+    eCfg = esp_ble_gap_config_adv_data_raw(rawAdv, sizeof(rawAdv));
+    tWait = millis();
+    while (!advRawDone && (millis() - tWait) < 500UL) {
+      delay(5);
+    }
+  }
 
   esp_ble_adv_params_t advParams;
   memset(&advParams, 0, sizeof(advParams));
-  advParams.adv_int_min       = 0x0030;  // 30 мс
-  advParams.adv_int_max       = 0x0050;  // 50 мс
+  advParams.adv_int_min       = 0x0020;  // 20 мс
+  advParams.adv_int_max       = 0x0030;  // 30 мс
   advParams.adv_type          = ADV_TYPE_IND;
   advParams.own_addr_type     = BLE_ADDR_TYPE_PUBLIC;
   advParams.peer_addr_type    = BLE_ADDR_TYPE_PUBLIC;
@@ -298,13 +309,23 @@ static void broadcastWeatherPacket(bool sensorOk, float tempC, float humPct, boo
   while (!advStartDone && (millis() - tWait) < 500UL) {
     delay(5);
   }
+  if (eStart != ESP_OK || !advStartDone || advStartStatus != 0) {
+    delay(60);
+    advStartDone = false;
+    advStartStatus = -1;
+    eStart = esp_ble_gap_start_advertising(&advParams);
+    tWait = millis();
+    while (!advStartDone && (millis() - tWait) < 500UL) {
+      delay(5);
+    }
+  }
   Serial.printf("[BLE] raw_cfg=%d(cb=%d) start=%d(cb=%d) window=%lums\n",
                 (int)eCfg, advRawStatus, (int)eStart, advStartStatus,
                 (unsigned long)BLE_ADV_WINDOW_MS);
 
   delay(BLE_ADV_WINDOW_MS);
   esp_ble_gap_stop_advertising();
-  delay(30);
+  delay(50);
   BLEDevice::setCustomGapHandler(nullptr);
   BLEDevice::deinit(false);
 }

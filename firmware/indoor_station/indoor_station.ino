@@ -47,6 +47,8 @@
 #include <BLEUtils.h>
 #include <BLEScan.h>
 #include <BLEAdvertisedDevice.h>
+#include <esp_gap_ble_api.h>
+#include <esp_bt.h>
 #include <math.h>
 #include <string.h>
 
@@ -73,7 +75,7 @@ static const uint8_t PIN_BTN_BACK  = 23;  // SB4 (перенесено с GPIO32
 // Тайминги и параметры
 static const uint32_t BLE_TIMEOUT_MS         = 180000UL;  // 180 с (согласно табл. 3.2 записки)
 static const uint32_t SENSOR_PERIOD_MS       = 2000UL;    // опрос AHT20/BMP280 каждые 2 с
-static const uint32_t BLE_SCAN_TIME_S        = 0;         // 0 = непрерывное сканирование BLE без пауз
+static const uint32_t BLE_SCAN_TIME_S        = 10;        // окно неблокирующего BLE-скана (10 с с автоперезапуском)
 static const uint32_t STATS_SAVE_INTERVAL_MS = 600000UL;  // запись min/max статистики в NVS не чаще раз в 10 мин
 static const uint32_t PRESS_STEP_MS          = 300000UL;  // шаг истории барометра (5 мин)
 static const uint8_t  PRESS_HIST_LEN         = 37;        // 36 * 5 мин = 3 часа истории давления
@@ -835,8 +837,14 @@ uint32_t lastDiagPrintMs     = 0;
 bool     initialDiagPrinted  = false;
 uint32_t bleRxCount          = 0;
 uint32_t bleAnyCount         = 0;
+uint32_t bleGapResCount      = 0;
+volatile int  bleGapParamStatus = -1;
+volatile int  bleGapStartStatus = -1;
+volatile bool bleGapStartSeen   = false;
+uint32_t bleScanStartMs      = 0;
 bool     bleDbgPending       = false;
 uint8_t  bleDbgLen           = 0;
+uint8_t  bleDbgReason        = 0;  // 0=ok, 1=noMfg, 2=len<12, 3=badHdr, 4=badCrc
 int      bleDbgRssi          = 0;
 uint8_t  bleDbgBytes[16]     = {0};
 uint8_t  i2cSdaBoot          = 1;
@@ -870,12 +878,13 @@ bool     stormBeepPlayed                 = false;
 // ============================================================================
 //  9. BLE-СКАНИРОВАНИЕ (РАСШИФРОВКА ПАКЕТА ОТ УЛИЧНОГО БЛОКА)
 // ============================================================================
-static void parseOutdoorPacket(const uint8_t* data, size_t len, int rssi) {
+// Возвращает: 0=OK, 2=len<12, 3=badHdr, 4=badCrc
+static uint8_t parseOutdoorPacket(const uint8_t* data, size_t len, int rssi) {
   // Ожидаемый формат: 12 байт [FF FF 'W' 'S' ver seq t_lo t_hi h_lo h_hi flags crc8]
-  if (len < 12) return;
-  if (data[0] != 0xFF || data[1] != 0xFF) return;
-  if (data[2] != 'W' || data[3] != 'S' || data[4] != 0x01) return;
-  if (calcCrc8(&data[2], 9) != data[11]) return;
+  if (len < 12) return 2;
+  if (data[0] != 0xFF || data[1] != 0xFF) return 3;
+  if (data[2] != 'W' || data[3] != 'S' || data[4] != 0x01) return 3;
+  if (calcCrc8(&data[2], 9) != data[11]) return 4;
 
   uint8_t seq = data[5];
   int16_t  tRaw = (int16_t)((uint16_t)data[6] | ((uint16_t)data[7] << 8));
@@ -901,17 +910,53 @@ static void parseOutdoorPacket(const uint8_t* data, size_t len, int rssi) {
   bleOut.lastRxMs = nowMs;
   if (!sameCycle) bleOut.newEvent = true;
   portEXIT_CRITICAL(&bleMux);
+  return 0;
 }
 
 class MeteoBleCallbacks : public BLEAdvertisedDeviceCallbacks {
-  // Перегрузки внутри класса для совместимости String (Core 3.x) и std::string (Core 2.x)
-  static const uint8_t* toBytes(const std::string& s, size_t& outLen) {
-    outLen = s.length();
-    return reinterpret_cast<const uint8_t*>(s.data());
+  // Копирует байты в буфер вызывающей стороны (безопасно для rvalue String в Core 3.x и std::string в Core 2.x;
+  // исключает висячий указатель и обнуление SSO-буфера в ~String())
+  static size_t copyBleBytes(const std::string& s, uint8_t* out, size_t maxOut) {
+    size_t n = s.length();
+    if (n > maxOut) n = maxOut;
+    if (n > 0) memcpy(out, s.data(), n);
+    return n;
   }
-  static const uint8_t* toBytes(const String& s, size_t& outLen) {
-    outLen = s.length();
-    return reinterpret_cast<const uint8_t*>(s.c_str());
+  static size_t copyBleBytes(const String& s, uint8_t* out, size_t maxOut) {
+    size_t n = s.length();
+    if (n > maxOut) n = maxOut;
+    if (n > 0) memcpy(out, s.c_str(), n);
+    return n;
+  }
+
+  static void extractFromRawPayload(const uint8_t* pay, size_t payLen,
+                                    uint8_t* mfgBuf, size_t& mfgLen,
+                                    bool& isMeteoName) {
+    if (pay == nullptr || payLen == 0) return;
+    size_t pos = 0;
+    while (pos < payLen) {
+      uint8_t adLen = pay[pos];
+      if (adLen == 0) break;
+      if (pos + 1U + (size_t)adLen > payLen) break;
+      uint8_t adType = pay[pos + 1U];
+      const uint8_t* adData = &pay[pos + 2U];
+      size_t adDataLen = (size_t)(adLen - 1U);
+
+      if (adType == 0xFF && adDataLen > 0) {
+        size_t n = (adDataLen > 31U) ? 31U : adDataLen;
+        memcpy(mfgBuf, adData, n);
+        mfgLen = n;
+      } else if ((adType == 0x09 || adType == 0x08) && adDataLen > 0) {
+        char nm[32];
+        size_t n = (adDataLen > 31U) ? 31U : adDataLen;
+        memcpy(nm, adData, n);
+        nm[n] = '\0';
+        if (strstr(nm, "METEO") != nullptr) {
+          isMeteoName = true;
+        }
+      }
+      pos += 1U + (size_t)adLen;
+    }
   }
 
   void onResult(BLEAdvertisedDevice dev) override {
@@ -919,41 +964,73 @@ class MeteoBleCallbacks : public BLEAdvertisedDeviceCallbacks {
     bleAnyCount++;
     portEXIT_CRITICAL(&bleMux);
 
-    bool isMeteoName = dev.haveName() && (strstr(dev.getName().c_str(), "METEO") != nullptr);
-    if (!dev.haveManufacturerData()) {
-      if (isMeteoName) {
-        portENTER_CRITICAL(&bleMux);
-        if (!bleDbgPending) {
-          bleDbgPending = true;
-          bleDbgLen     = 0;
-          bleDbgRssi    = dev.getRSSI();
-        }
-        portEXIT_CRITICAL(&bleMux);
+    uint8_t mfgBuf[32] = {0};
+    size_t  mfgLen = 0;
+    bool    isMeteoName = false;
+
+    // 1. Основной путь: прямой LTV-разбор сырого рекламного буфера (без String/кучи/SSO)
+    extractFromRawPayload(dev.getPayload(), dev.getPayloadLength(), mfgBuf, mfgLen, isMeteoName);
+
+    // 2. Резервный путь: копирование из parsed-полей, если payload недоступен
+    if (!isMeteoName && dev.haveName()) {
+      uint8_t nmBuf[32] = {0};
+      size_t nmLen = copyBleBytes(dev.getName(), nmBuf, 31);
+      nmBuf[nmLen] = '\0';
+      if (strstr(reinterpret_cast<const char*>(nmBuf), "METEO") != nullptr) {
+        isMeteoName = true;
       }
-      return;
+    }
+    if (mfgLen == 0 && dev.haveManufacturerData()) {
+      mfgLen = copyBleBytes(dev.getManufacturerData(), mfgBuf, sizeof(mfgBuf));
     }
 
-    size_t len = 0;
-    const uint8_t* bytes = toBytes(dev.getManufacturerData(), len);
-    if (isMeteoName || (len >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFF)) {
+    int rssi = dev.getRSSI();
+    uint8_t parseRes = 1;  // 1=noMfg
+    if (mfgLen > 0) {
+      parseRes = parseOutdoorPacket(mfgBuf, mfgLen, rssi);
+    }
+
+    if (isMeteoName || (mfgLen >= 2 && mfgBuf[0] == 0xFF && mfgBuf[1] == 0xFF)) {
       portENTER_CRITICAL(&bleMux);
       if (!bleDbgPending) {
         bleDbgPending = true;
-        bleDbgLen     = (uint8_t)((len > 16) ? 16 : len);
-        bleDbgRssi    = dev.getRSSI();
-        for (uint8_t i = 0; i < bleDbgLen; ++i) bleDbgBytes[i] = bytes[i];
+        bleDbgLen     = (uint8_t)((mfgLen > 16U) ? 16U : mfgLen);
+        bleDbgReason  = parseRes;
+        bleDbgRssi    = rssi;
+        for (uint8_t i = 0; i < bleDbgLen; ++i) bleDbgBytes[i] = mfgBuf[i];
       }
       portEXIT_CRITICAL(&bleMux);
-    }
-    if (len >= 12) {
-      parseOutdoorPacket(bytes, len, dev.getRSSI());
     }
   }
 };
 static MeteoBleCallbacks bleAdvCallbacks;
 
+static void onIndoorGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* param) {
+  if (param == nullptr) return;
+  if (event == ESP_GAP_BLE_SCAN_PARAM_SET_COMPLETE_EVT) {
+    bleGapParamStatus = (int)param->scan_param_cmpl.status;
+  } else if (event == ESP_GAP_BLE_SCAN_START_COMPLETE_EVT) {
+    bleGapStartStatus = (int)param->scan_start_cmpl.status;
+    bleGapStartSeen = true;
+  } else if (event == ESP_GAP_BLE_SCAN_RESULT_EVT &&
+             param->scan_rst.search_evt == ESP_GAP_SEARCH_INQ_RES_EVT) {
+    portENTER_CRITICAL(&bleMux);
+    bleGapResCount++;
+    portEXIT_CRITICAL(&bleMux);
+  }
+}
+
 static void onBleScanComplete(BLEScanResults /*results*/) {
   bleScanDone = true;
+}
+
+static bool startBleScanCycle() {
+  if (pBLEScan == nullptr) return false;
+  pBLEScan->clearResults();
+  bleScanDone = false;
+  bleGapStartSeen = false;
+  bleScanStartMs = millis();
+  return pBLEScan->start(BLE_SCAN_TIME_S, onBleScanComplete, false);
 }
 
 // ============================================================================
@@ -2223,10 +2300,13 @@ static void renderDiagnosticsScreen(const OutdoorData& od) {
       snprintf(r1, sizeof(r1), "BLE:OK #%u %ddBm", od.seq, od.rssi);
       snprintf(r2, sizeof(r2), "Age:%lus Any:%lu", (unsigned long)ageS, (unsigned long)anyCnt);
     } else {
+      uint32_t gapCnt = 0;
+      portENTER_CRITICAL(&bleMux);
+      gapCnt = bleGapResCount;
+      portEXIT_CRITICAL(&bleMux);
       snprintf(r1, sizeof(r1), "BLE:wait Any:%lu", (unsigned long)anyCnt);
-      snprintf(r2, sizeof(r2), "BTN:%d%d%d%d",
-               digitalRead(PIN_BTN_MENU), digitalRead(PIN_BTN_UP),
-               digitalRead(PIN_BTN_DOWN), digitalRead(PIN_BTN_BACK));
+      snprintf(r2, sizeof(r2), "Gap:%lu st:%d/%d",
+               (unsigned long)gapCnt, bleGapParamStatus, bleGapStartStatus);
     }
     snprintf(r3, sizeof(r3), "[DN]Page [BK]Back");
   }
@@ -2303,21 +2383,24 @@ static void printDiagReport(uint32_t now, const OutdoorData& od) {
                 (int)btnStuckAtBoot[0], (int)btnStuckAtBoot[1],
                 (int)btnStuckAtBoot[2], (int)btnStuckAtBoot[3]);
   uint32_t anyCnt = 0;
+  uint32_t gapCnt = 0;
   portENTER_CRITICAL(&bleMux);
   anyCnt = bleAnyCount;
+  gapCnt = bleGapResCount;
   portEXIT_CRITICAL(&bleMux);
   bool sWarn = false, bWarn = false, lWarn = false;
   checkWarnings(od, sWarn, bWarn, lWarn);
   ForecastInfo fc = computeForecast(now);
   VentInfo vi = computeVentInfo(od, bWarn);
-  Serial.printf("[STAT] up=%lus scr=%u BTN=%d%d%d%d T=%.1f H=%.0f P=%.0fmm FCST=%s(%+.2fhPa,%um) Td=%.1f V=%s N=%d BLE_rx=%lu(any=%lu) buzz=%d\n",
+  Serial.printf("[STAT] up=%lus scr=%u BTN=%d%d%d%d T=%.1f H=%.0f P=%.0fmm FCST=%s(%+.2fhPa,%um) Td=%.1f V=%s N=%d BLE_rx=%lu(any=%lu,gap=%lu,st=%d/%d) buzz=%d\n",
                 (unsigned long)(now / 1000UL), (unsigned)screen,
                 digitalRead(PIN_BTN_MENU), digitalRead(PIN_BTN_UP),
                 digitalRead(PIN_BTN_DOWN), digitalRead(PIN_BTN_BACK),
                 (double)inTempC, (double)inHumPct, (double)inPressMm,
                 fc.code4, (double)fc.dp3hHpa, (unsigned)fc.elapsedMin,
                 (double)vi.dewInC, vi.advice8, (int)isNightTimeNow(),
-                (unsigned long)bleRxCount, (unsigned long)anyCnt,
+                (unsigned long)bleRxCount, (unsigned long)anyCnt, (unsigned long)gapCnt,
+                bleGapParamStatus, bleGapStartStatus,
                 (int)(buzzerToneActive || alarmActive || diagTestRunning));
 }
 
@@ -2403,16 +2486,26 @@ void setup() {
   lcd.printLine(2, " Init BLE radio...  ");
   Serial.println(F("[BLE] Initializing..."));
 
-  // Инициализация BLE-сканера
+  // Инициализация BLE-сканера (неблокирующие циклы по 10 с + прямой парсинг raw payload)
   BLEDevice::init("METEO-IN");
+  BLEDevice::setCustomGapHandler(onIndoorGapEvent);
   pBLEScan = BLEDevice::getScan();
-  pBLEScan->setAdvertisedDeviceCallbacks(&bleAdvCallbacks, true, true);
+  pBLEScan->setAdvertisedDeviceCallbacks(&bleAdvCallbacks, true, false);
   pBLEScan->setActiveScan(false);
-  pBLEScan->setInterval(100);
-  pBLEScan->setWindow(100);
-  bleScanDone = false;
-  bool scanOk = pBLEScan->start(BLE_SCAN_TIME_S, onBleScanComplete, false);
-  Serial.printf("[BLE] Continuous scan started: ok=%d\n", (int)scanOk);
+  pBLEScan->setInterval(80);
+  pBLEScan->setWindow(72);
+  delay(50);
+  bool scanOk = startBleScanCycle();
+  uint32_t bleWaitMs = millis();
+  while (!bleGapStartSeen && (millis() - bleWaitMs) < 300UL) {
+    delay(5);
+  }
+  if (bleGapStartSeen && bleGapStartStatus != 0) {
+    delay(50);
+    scanOk = startBleScanCycle();
+  }
+  Serial.printf("[BLE] Scan started: ok=%d paramSt=%d startSt=%d dur=%lus\n",
+                (int)scanOk, bleGapParamStatus, bleGapStartStatus, (unsigned long)BLE_SCAN_TIME_S);
 
   // Повторная синхронизация LCD после пика потребления BLE-радиомодуля
   delay(100);
@@ -2430,17 +2523,25 @@ void setup() {
 void loop() {
   uint32_t now = millis();
 
-  // 1. Неблокирующий перезапуск окна BLE-сканирования
-  if (bleScanDone && pBLEScan != nullptr) {
-    bleScanDone = false;
-    pBLEScan->clearResults();
-    pBLEScan->start(BLE_SCAN_TIME_S, onBleScanComplete, false);
+  // 1. Неблокирующий перезапуск окна BLE-сканирования (+ сторожевой таймер)
+  if (pBLEScan != nullptr) {
+    bool scanTimedOut = (!bleScanDone) && ((now - bleScanStartMs) >= (BLE_SCAN_TIME_S * 1000UL + 3500UL));
+    if (bleScanDone || scanTimedOut) {
+      if (scanTimedOut) {
+        Serial.printf("[BLE] Scan watchdog restart (paramSt=%d startSt=%d)\n",
+                      bleGapParamStatus, bleGapStartStatus);
+        pBLEScan->stop();
+        delay(20);
+      }
+      startBleScanCycle();
+    }
   }
 
   // 2. Безопасное копирование последних уличных данных из BLE-потока
   OutdoorData od{};
   bool hasDbg = false;
   uint8_t dbgLen = 0;
+  uint8_t dbgReason = 0;
   int dbgRssi = 0;
   uint8_t dbgBuf[16] = {0};
   portENTER_CRITICAL(&bleMux);
@@ -2450,6 +2551,7 @@ void loop() {
   if (bleDbgPending) {
     hasDbg = true;
     dbgLen = bleDbgLen;
+    dbgReason = bleDbgReason;
     dbgRssi = bleDbgRssi;
     for (uint8_t i = 0; i < dbgLen; ++i) dbgBuf[i] = bleDbgBytes[i];
     bleDbgPending = false;
@@ -2465,8 +2567,10 @@ void loop() {
       hpos += (size_t)snprintf(hexStr + hpos, sizeof(hexStr) - hpos,
                                "%s%02X", (i > 0) ? " " : "", dbgBuf[i]);
     }
-    Serial.printf("[BLE-RAW] rssi=%d mfgLen=%u hex=[%s]\n",
-                  dbgRssi, (unsigned)dbgLen, (dbgLen > 0) ? hexStr : "none");
+    static const char* const reasonStr[5] = {"ok", "noMfg", "len<12", "badHdr", "badCrc"};
+    const char* rStr = (dbgReason < 5) ? reasonStr[dbgReason] : "?";
+    Serial.printf("[BLE-RAW] st=%s rssi=%d mfgLen=%u hex=[%s]\n",
+                  rStr, dbgRssi, (unsigned)dbgLen, (dbgLen > 0) ? hexStr : "none");
   }
 
   if (gotNewBle) {

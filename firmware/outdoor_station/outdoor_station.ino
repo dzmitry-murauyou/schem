@@ -12,9 +12,10 @@
  *        * DATA -> GPIO4 + подтягивающий резистор 4,7 кОм на 3V3
  *                  (если DHT22 на готовой 3-пиновой платке, резистор обычно уже есть)
  *        * GND  -> GND
- *    - Кнопка синхронизации SB5 (принудительная отправка пакета):
- *        * Один контакт -> GPIO33 + внешний подтягивающий резистор 10 кОм на 3V3
- *        * Второй контакт -> GND
+ *    - Кнопка синхронизации SB5 (принудительная отправка пакета, без подключения к GND):
+ *        * Один контакт -> GPIO33 (вход пробуждения EXT0 с внутренней подтяжкой INPUT_PULLUP)
+ *        * Второй контакт -> GPIO32 (виртуальная земля: OUTPUT LOW + rtc_gpio_hold_en в Deep Sleep)
+ *        (допустим также внешний подтягивающий резистор 10 кОм с GPIO33 на 3V3)
  *    - Индикация передачи пакета:
  *        * Встроенный синий светодиод на плате ESP32 DevKit V1 (GPIO2, активный HIGH)
  *          мигает серией вспышек во время активного окна BLE-вещания.
@@ -45,7 +46,8 @@
 // ============================================================================
 static const uint8_t  PIN_DHT_DATA       = 4;    // GPIO4  (DHT22 DATA + 4,7 кОм к 3V3)
 static const uint8_t  PIN_BOARD_LED      = 2;    // GPIO2  (встроенный синий светодиод платы, активный HIGH)
-static const uint8_t  PIN_SYNC_BTN       = 33;   // GPIO33 (SB5 на GND + 10 кОм к 3V3, RTC EXT0)
+static const uint8_t  PIN_SYNC_BTN       = 33;   // GPIO33 (SB5 вход: EXT0 + pull-up, RTC_GPIO)
+static const uint8_t  PIN_SYNC_GND       = 32;   // GPIO32 (SB5 виртуальный GND: LOW + rtc_gpio_hold_en во сне)
 
 static const uint32_t SLEEP_INTERVAL_S   = 60;   // период отправки данных в секундах (по проекту 60 с)
 static const uint32_t BLE_ADV_WINDOW_MS  = 1800; // длительность BLE-вещания за 1 цикл, мс
@@ -365,13 +367,25 @@ static void goToDeepSleep() {
   pinMode(PIN_BOARD_LED, INPUT);
   pinMode(PIN_DHT_DATA, INPUT);
 
+  // Удерживаем виртуальную землю кнопки SB5 (GPIO32 = LOW) в течение Deep Sleep
+  rtc_gpio_hold_dis(GPIO_NUM_32);
+  rtc_gpio_init(GPIO_NUM_32);
+  rtc_gpio_set_direction(GPIO_NUM_32, RTC_GPIO_MODE_OUTPUT_ONLY);
+  rtc_gpio_pullup_dis(GPIO_NUM_32);
+  rtc_gpio_pulldown_dis(GPIO_NUM_32);
+  rtc_gpio_set_level(GPIO_NUM_32, 0);
+  rtc_gpio_hold_en(GPIO_NUM_32);
+
   // Настраиваем пробуждение по таймеру и по нажатию SB5 (LOW на GPIO33)
-  esp_sleep_enable_timer_wakeup((uint64_t)SLEEP_INTERVAL_S * 1000000ULL);
+  rtc_gpio_init(GPIO_NUM_33);
+  rtc_gpio_set_direction(GPIO_NUM_33, RTC_GPIO_MODE_INPUT_ONLY);
   rtc_gpio_pullup_en(GPIO_NUM_33);
   rtc_gpio_pulldown_dis(GPIO_NUM_33);
+  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+  esp_sleep_enable_timer_wakeup((uint64_t)SLEEP_INTERVAL_S * 1000000ULL);
   esp_sleep_enable_ext0_wakeup(GPIO_NUM_33, 0);
 
-  Serial.printf("[SLEEP] Deep sleep for %lu s (SB5=GPIO33 wakeup enabled)...\n",
+  Serial.printf("[SLEEP] Deep sleep for %lu s (SB5=GPIO33/GPIO32 wakeup enabled)...\n",
                 (unsigned long)SLEEP_INTERVAL_S);
   Serial.flush();
   esp_deep_sleep_start();
@@ -384,9 +398,15 @@ void setup() {
   Serial.begin(115200);
   delay(80);
 
-  // Возвращаем GPIO33 из RTC-режима в обычный цифровой вход после сна
+  // Возвращаем виртуальный GND (GPIO32) и вход кнопки SB5 (GPIO33) из RTC-режима
+  rtc_gpio_hold_dis(GPIO_NUM_32);
+  rtc_gpio_deinit(GPIO_NUM_32);
+  pinMode(PIN_SYNC_GND, OUTPUT);
+  digitalWrite(PIN_SYNC_GND, LOW);
+
   rtc_gpio_deinit(GPIO_NUM_33);
   pinMode(PIN_SYNC_BTN, INPUT_PULLUP);
+  delayMicroseconds(50);
 
   esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
   bool manualSync = (wakeCause == ESP_SLEEP_WAKEUP_EXT0) || (digitalRead(PIN_SYNC_BTN) == LOW);

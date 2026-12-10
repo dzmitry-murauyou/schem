@@ -535,6 +535,8 @@ public:
   bool begin() {
     const uint8_t addrs[2] = {0x76, 0x77};
     _addr = 0;
+    _chipId = 0;
+    _valid = false;
     for (uint8_t a : addrs) {
       uint8_t id = read8(a, 0xD0);
       if (id == 0x58 || id == 0x60) {  // 0x58 = BMP280, 0x60 = BME280
@@ -547,33 +549,83 @@ public:
       _present = false;
       return false;
     }
+    _present = true;
 
-    // Сброс и загрузка 24 байт калибровочных коэффициентов (0x88..0x9F)
-    write8(0xE0, 0xB6);
-    delay(10);
-
-    uint8_t cal[24] = {0};
-    if (!readBytes(0x88, cal, 24)) {
-      _present = false;
+    // Мягкий сброс и ожидание завершения копирования калибровки из NVM (status.im_update == 0)
+    if (!write8(0xE0, 0xB6)) {
       return false;
     }
-    _digT1 = (uint16_t)(cal[0]  | (cal[1]  << 8));
-    _digT2 = (int16_t) (cal[2]  | (cal[3]  << 8));
-    _digT3 = (int16_t) (cal[4]  | (cal[5]  << 8));
-    _digP1 = (uint16_t)(cal[6]  | (cal[7]  << 8));
-    _digP2 = (int16_t) (cal[8]  | (cal[9]  << 8));
-    _digP3 = (int16_t) (cal[10] | (cal[11] << 8));
-    _digP4 = (int16_t) (cal[12] | (cal[13] << 8));
-    _digP5 = (int16_t) (cal[14] | (cal[15] << 8));
-    _digP6 = (int16_t) (cal[16] | (cal[17] << 8));
-    _digP7 = (int16_t) (cal[18] | (cal[19] << 8));
-    _digP8 = (int16_t) (cal[20] | (cal[21] << 8));
-    _digP9 = (int16_t) (cal[22] | (cal[23] << 8));
+    delay(5);
+    uint32_t rstWaitMs = millis();
+    while ((read8(_addr, 0xF3) & 0x01) != 0 && (millis() - rstWaitMs) < 50UL) {
+      delay(2);
+    }
+    delay(5);
 
-    // t_sb = 1000 ms (101), IIR filter = 16 (100) -> 0xB0; osrs_t = x2 (010), osrs_p = x16 (101), normal (11) -> 0x57
-    write8(0xF5, 0xB0);
-    write8(0xF4, 0x57);
-    _present = true;
+    // Пословное чтение калибровки (0x88..0x9F) как в Adafruit_BMP280 + двойная сверка:
+    // на ряде модулей 24-байтный burst read искажает часть коэффициентов, что сбивает давление.
+    uint16_t w1[12] = {0};
+    uint16_t w2[12] = {0};
+    bool calOk = false;
+    for (uint8_t attempt = 0; attempt < 5; ++attempt) {
+      if (!readCalWords(w1)) {
+        delay(5);
+        continue;
+      }
+      delay(2);
+      if (!readCalWords(w2)) {
+        delay(5);
+        continue;
+      }
+      bool same = true;
+      for (uint8_t i = 0; i < 12; ++i) {
+        if (w1[i] != w2[i]) {
+          same = false;
+          break;
+        }
+      }
+      if (!same) {
+        delay(5);
+        continue;
+      }
+      bool sane = (w1[0] != 0 && w1[0] != 0xFFFFU &&
+                   w1[3] != 0 && w1[3] != 0xFFFFU &&
+                   (w1[1] != 0 || w1[2] != 0) &&
+                   (w1[4] != 0 || w1[5] != 0));
+      if (sane) {
+        calOk = true;
+        break;
+      }
+      delay(5);
+    }
+    if (!calOk) {
+      return false;
+    }
+
+    _digT1 = (uint16_t)w1[0];
+    _digT2 = (int16_t)w1[1];
+    _digT3 = (int16_t)w1[2];
+    _digP1 = (uint16_t)w1[3];
+    _digP2 = (int16_t)w1[4];
+    _digP3 = (int16_t)w1[5];
+    _digP4 = (int16_t)w1[6];
+    _digP5 = (int16_t)w1[7];
+    _digP6 = (int16_t)w1[8];
+    _digP7 = (int16_t)w1[9];
+    _digP8 = (int16_t)w1[10];
+    _digP9 = (int16_t)w1[11];
+
+    // Согласно даташиту Bosch (разд. 4.3.5), регистр config (0xF5) надёжно записывается только в Sleep mode
+    if (!applyConfig()) {
+      return false;
+    }
+
+    // Дождаться окончания первого преобразования (osrs_t=x2, osrs_p=x16 -> до ~43 мс)
+    delay(45);
+    uint32_t measWaitMs = millis();
+    while ((read8(_addr, 0xF3) & 0x08) != 0 && (millis() - measWaitMs) < 100UL) {
+      delay(5);
+    }
     return true;
   }
 
@@ -582,7 +634,7 @@ public:
   uint8_t chipId() const { return _chipId; }
 
   bool read(float& outTempC, float& outPressHpa, float& outPressMmHg) {
-    if (!_present) return false;
+    if (!_present || _digT1 == 0 || _digP1 == 0) return false;
     uint8_t d[6] = {0};
     if (!readBytes(0xF7, d, 6)) {
       _valid = false;
@@ -591,7 +643,17 @@ public:
 
     int32_t adcP = ((int32_t)d[0] << 12) | ((int32_t)d[1] << 4) | ((int32_t)d[2] >> 4);
     int32_t adcT = ((int32_t)d[3] << 12) | ((int32_t)d[4] << 4) | ((int32_t)d[5] >> 4);
-    if (adcP == 0x80000 || adcT == 0x80000) {
+    _lastAdcP = adcP;
+    _lastAdcT = adcT;
+
+    if (adcP == 0x80000 || adcT == 0x80000 ||
+        adcP <= 0 || adcT <= 0 ||
+        adcP >= 0xFFFFF || adcT >= 0xFFFFF) {
+      // Если датчик сбросился в Sleep mode — переинициализируем рабочие регистры
+      _ctrlMeas = read8(_addr, 0xF4);
+      if ((_ctrlMeas & 0x03) == 0) {
+        applyConfig();
+      }
       _valid = false;
       return false;
     }
@@ -603,12 +665,12 @@ public:
     int32_t tFine = var1 + var2;
     float tempC = ((tFine * 5 + 128) >> 8) / 100.0f;
 
-    // Расчёт давления (64-битная формула Bosch)
+    // Расчёт давления (64-битная формула Bosch без левых сдвигов отрицательных чисел)
     int64_t pVar1 = ((int64_t)tFine) - 128000;
     int64_t pVar2 = pVar1 * pVar1 * (int64_t)_digP6;
-    pVar2 = pVar2 + ((pVar1 * (int64_t)_digP5) << 17);
-    pVar2 = pVar2 + (((int64_t)_digP4) << 35);
-    pVar1 = ((pVar1 * pVar1 * (int64_t)_digP3) >> 8) + ((pVar1 * (int64_t)_digP2) << 12);
+    pVar2 = pVar2 + ((pVar1 * (int64_t)_digP5) * 131072LL);
+    pVar2 = pVar2 + (((int64_t)_digP4) * 34359738368LL);
+    pVar1 = ((pVar1 * pVar1 * (int64_t)_digP3) >> 8) + ((pVar1 * (int64_t)_digP2) * 4096LL);
     pVar1 = (((((int64_t)1) << 47) + pVar1) * ((int64_t)_digP1)) >> 33;
     if (pVar1 == 0) {
       _valid = false;
@@ -619,13 +681,17 @@ public:
     p = (((p << 31) - pVar2) * 3125) / pVar1;
     pVar1 = (((int64_t)_digP9) * (p >> 13) * (p >> 13)) >> 25;
     pVar2 = (((int64_t)_digP8) * p) >> 19;
-    p = ((p + pVar1 + pVar2) >> 8) + (((int64_t)_digP7) << 4);
+    p = ((p + pVar1 + pVar2) >> 8) + (((int64_t)_digP7) * 16LL);
 
     float pa = (float)p / 256.0f;
     float hpa = pa / 100.0f;
     float mmhg = pa * 0.00750062f;
 
-    if (hpa < 300.0f || hpa > 1100.0f) {
+    _lastTempC = tempC;
+    _lastPressHpa = hpa;
+    _lastPressMm = mmhg;
+
+    if (tempC < -45.0f || tempC > 85.0f || hpa < 300.0f || hpa > 1100.0f) {
       _valid = false;
       return false;
     }
@@ -638,6 +704,23 @@ public:
   }
 
   bool isValid() const { return _valid; }
+  uint16_t digT1() const { return _digT1; }
+  int16_t  digT2() const { return _digT2; }
+  int16_t  digT3() const { return _digT3; }
+  uint16_t digP1() const { return _digP1; }
+  int16_t  digP2() const { return _digP2; }
+  int16_t  digP3() const { return _digP3; }
+  int16_t  digP4() const { return _digP4; }
+  int16_t  digP5() const { return _digP5; }
+  int16_t  digP6() const { return _digP6; }
+  int16_t  digP7() const { return _digP7; }
+  int16_t  digP8() const { return _digP8; }
+  int16_t  digP9() const { return _digP9; }
+  uint8_t  ctrlMeas()  const { return _ctrlMeas; }
+  uint8_t  configReg() const { return _configReg; }
+  int32_t  lastAdcP()  const { return _lastAdcP; }
+  int32_t  lastAdcT()  const { return _lastAdcT; }
+  float    lastTempC() const { return _lastTempC; }
 
 private:
   uint8_t _addr = 0;
@@ -651,28 +734,76 @@ private:
   int16_t  _digP2 = 0, _digP3 = 0, _digP4 = 0, _digP5 = 0;
   int16_t  _digP6 = 0, _digP7 = 0, _digP8 = 0, _digP9 = 0;
 
-  uint8_t read8(uint8_t addr, uint8_t reg) {
-    Wire.beginTransmission(addr);
-    Wire.write(reg);
-    if (Wire.endTransmission() != 0) return 0;
-    if (Wire.requestFrom(addr, (uint8_t)1) < 1) return 0;
-    return Wire.read();
+  uint8_t _ctrlMeas = 0;
+  uint8_t _configReg = 0;
+  int32_t _lastAdcP = 0;
+  int32_t _lastAdcT = 0;
+  float   _lastTempC = NAN;
+  float   _lastPressHpa = NAN;
+  float   _lastPressMm = NAN;
+
+  bool applyConfig() {
+    // 1. Sleep mode; 2. t_sb=500ms(100), IIR=4(010), reserved=00 -> 0x88; 3. osrs_t=x2, osrs_p=x16, normal -> 0x57
+    if (!write8(0xF4, 0x00)) return false;
+    delay(2);
+    if (!write8(0xF5, 0x88)) return false;
+    if (!write8(0xF4, 0x57)) return false;
+    delay(2);
+    _configReg = read8(_addr, 0xF5);
+    _ctrlMeas  = read8(_addr, 0xF4);
+    return (_ctrlMeas & 0x03) == 0x03;
   }
 
-  void write8(uint8_t reg, uint8_t val) {
+  bool readCalWords(uint16_t words[12]) {
+    for (uint8_t i = 0; i < 12; ++i) {
+      if (!read16Le((uint8_t)(0x88 + i * 2), words[i])) return false;
+    }
+    return true;
+  }
+
+  bool readBytesAddr(uint8_t addr, uint8_t reg, uint8_t* buf, size_t len) {
+    // Пробуем стандартный Repeated Start (sendStop=false), затем STOP+START для клонов
+    for (uint8_t mode = 0; mode < 2; ++mode) {
+      bool sendStop = (mode == 1);
+      Wire.beginTransmission(addr);
+      Wire.write(reg);
+      if (Wire.endTransmission(sendStop) != 0) continue;
+      size_t got = Wire.requestFrom((uint8_t)addr, (size_t)len, true);
+      if (got >= len && Wire.available() >= (int)len) {
+        for (size_t i = 0; i < len; ++i) buf[i] = (uint8_t)Wire.read();
+        while (Wire.available() > 0) (void)Wire.read();
+        return true;
+      }
+      while (Wire.available() > 0) (void)Wire.read();
+    }
+    return false;
+  }
+
+  uint8_t read8(uint8_t addr, uint8_t reg) {
+    uint8_t v = 0;
+    return readBytesAddr(addr, reg, &v, 1) ? v : 0;
+  }
+
+  bool read16Le(uint8_t reg, uint16_t& outVal) {
+    uint8_t b[2] = {0, 0};
+    if (!readBytes(_addr, reg, b, 2)) return false;
+    outVal = (uint16_t)(b[0] | ((uint16_t)b[1] << 8));
+    return true;
+  }
+
+  bool write8(uint8_t reg, uint8_t val) {
     Wire.beginTransmission(_addr);
     Wire.write(reg);
     Wire.write(val);
-    Wire.endTransmission();
+    return Wire.endTransmission() == 0;
   }
 
   bool readBytes(uint8_t reg, uint8_t* buf, size_t len) {
-    Wire.beginTransmission(_addr);
-    Wire.write(reg);
-    if (Wire.endTransmission() != 0) return false;
-    if (Wire.requestFrom(_addr, (uint8_t)len) < (int)len) return false;
-    for (size_t i = 0; i < len; ++i) buf[i] = Wire.read();
-    return true;
+    return readBytesAddr(_addr, reg, buf, len);
+  }
+
+  bool readBytes(uint8_t addr, uint8_t reg, uint8_t* buf, size_t len) {
+    return readBytesAddr(addr, reg, buf, len);
   }
 };
 
@@ -2122,7 +2253,7 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
       } else if (btn == BTN_DOWN) {
         (void)od;
         if (!diagTestRunning) {
-          diagPage = (uint8_t)((diagPage + 1) % 2);
+          diagPage = (uint8_t)((diagPage + 1) % 3);
         }
       }
       break;
@@ -2534,8 +2665,8 @@ static void renderDiagnosticsScreen(const OutdoorData& od) {
              bmp280.isPresent() ? bmp280.address() : 0);
     snprintf(r2, sizeof(r2), "LCD:0x%02X  RTC:%s",
              lcd.address(), rtcValid ? "OK " : "ERR");
-    snprintf(r3, sizeof(r3), "[UP]Test LED/Buz/LCD");
-  } else {
+    snprintf(r3, sizeof(r3), "[UP]Test   [DN]Page");
+  } else if (diagPage == 1) {
     uint32_t anyCnt = 0;
     uint32_t lostCnt = 0;
     portENTER_CRITICAL(&bleMux);
@@ -2559,6 +2690,22 @@ static void renderDiagnosticsScreen(const OutdoorData& od) {
                (unsigned long)gapCnt, bleGapParamStatus, bleGapStartStatus);
     }
     snprintf(r3, sizeof(r3), "[DN]Page [BK]Back");
+  } else {
+    if (bmp280.isPresent()) {
+      char tStr[8], pStr[6];
+      if (isnan(bmp280.lastTempC())) snprintf(tStr, sizeof(tStr), " --.-");
+      else snprintf(tStr, sizeof(tStr), "%+5.1f", (double)bmp280.lastTempC());
+      if (isnan(inPressHpa)) snprintf(pStr, sizeof(pStr), "----");
+      else snprintf(pStr, sizeof(pStr), "%4.0f", (double)inPressHpa);
+      snprintf(r1, sizeof(r1), "B:%02X/%02X %sC %s",
+               bmp280.address(), bmp280.chipId(), tStr, pStr);
+      snprintf(r2, sizeof(r2), "P:%6ld P1:%5u",
+               (long)bmp280.lastAdcP(), (unsigned)bmp280.digP1());
+    } else {
+      snprintf(r1, sizeof(r1), "BMP280: NOT FOUND   ");
+      snprintf(r2, sizeof(r2), "Check 3V3 / SDA/SCL ");
+    }
+    snprintf(r3, sizeof(r3), "[DN]Page [BK]Back");
   }
   lcd.printLine(0, "== DIAGNOSTICS =====");
   lcd.printLine(1, r1);
@@ -2567,6 +2714,13 @@ static void renderDiagnosticsScreen(const OutdoorData& od) {
 }
 
 static void i2cRecoverAndScan() {
+  static bool wireInitialized = false;
+  if (wireInitialized) {
+#if defined(WIRE_HAS_END)
+    Wire.end();
+    delay(2);
+#endif
+  }
   pinMode(PIN_I2C_SDA, INPUT_PULLUP);
   pinMode(PIN_I2C_SCL, INPUT_PULLUP);
   delayMicroseconds(50);
@@ -2598,7 +2752,9 @@ static void i2cRecoverAndScan() {
   i2cSclPost = (uint8_t)digitalRead(PIN_I2C_SCL);
 
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+  wireInitialized = true;
   Wire.setClock(100000);
+  Wire.setTimeOut(50);
 
   if (i2cSdaPost == LOW || i2cSclPost == LOW) {
     snprintf(i2cScanList, sizeof(i2cScanList), "BUS_LOW");
@@ -2655,6 +2811,10 @@ static void printDiagReport(uint32_t now, const OutdoorData& od) {
                 (unsigned long)bleRxCount, (unsigned long)lostCnt, (unsigned long)anyCnt, (unsigned long)gapCnt,
                 bleGapParamStatus, bleGapStartStatus,
                 (int)(buzzerToneActive || alarmActive || diagTestRunning));
+  Serial.printf("[BMP] ok=%d adcP=%ld adcT=%ld Tb=%.2fC P=%.2fhPa(%.1fmm) ctrl=0x%02X cfg=0x%02X\n",
+                (int)bmp280.isValid(), (long)bmp280.lastAdcP(), (long)bmp280.lastAdcT(),
+                (double)bmp280.lastTempC(), (double)inPressHpa, (double)inPressMm,
+                (unsigned)bmp280.ctrlMeas(), (unsigned)bmp280.configReg());
 }
 
 // ============================================================================
@@ -2717,7 +2877,15 @@ void setup() {
   rtcValid = rtc.readTime(nowDt);
 
   Serial.printf("[AHT20] %s\n", okAht ? "OK (0x38)" : "NOT FOUND");
-  Serial.printf("[BMP280] %s (0x%02X, id=0x%02X)\n", okBmp ? "OK" : "NOT FOUND", bmp280.address(), bmp280.chipId());
+  Serial.printf("[BMP280] %s (0x%02X, id=0x%02X)\n", okBmp ? "OK" : "NOT FOUND/ERR", bmp280.address(), bmp280.chipId());
+  if (okBmp) {
+    Serial.printf("[BMP-CAL] ctrl=0x%02X cfg=0x%02X T=[%u,%d,%d] P=[%u,%d,%d,%d,%d,%d,%d,%d,%d]\n",
+                  (unsigned)bmp280.ctrlMeas(), (unsigned)bmp280.configReg(),
+                  (unsigned)bmp280.digT1(), (int)bmp280.digT2(), (int)bmp280.digT3(),
+                  (unsigned)bmp280.digP1(), (int)bmp280.digP2(), (int)bmp280.digP3(),
+                  (int)bmp280.digP4(), (int)bmp280.digP5(), (int)bmp280.digP6(),
+                  (int)bmp280.digP7(), (int)bmp280.digP8(), (int)bmp280.digP9());
+  }
   Serial.printf("[DS1302] %s\n", rtcValid ? "OK" : "CLOCK HALTED/ERROR");
 
   // Первый опрос датчиков до запуска BLE

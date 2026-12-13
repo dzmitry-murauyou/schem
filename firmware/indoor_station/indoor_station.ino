@@ -11,8 +11,9 @@
  *    - DHT11 — температура и влажность внутри, DATA = GPIO4 (D4)
  *      (VCC 3.3 В, GND; SDA/SCL для DHT11 не используются)
  *      На текущей плате J_SENSOR.1=3.3V, .2=GND, .3=SCL, .4=SDA:
- *      питание можно взять с .1/.2, DATA отдельным проводом вести на GPIO4;
- *      .3/.4 оставить неподключёнными к DHT11, LCD остаётся на I2C.
+ *      питание можно взять с .1/.2, DATA отдельным проводом вести на контакт D4
+ *      (GPIO4) самого ESP32; .3/.4 не подключать к DHT11. Для голого датчика
+ *      без встроенной подтяжки нужен резистор 4.7–10 кОм DATA -> 3.3V.
  *    - Часы DS1302 (3-проводной интерфейс):
  *        * RST (CE) = GPIO16
  *        * DAT (IO) = GPIO17
@@ -447,12 +448,13 @@ public:
     pinMode(_pin, OUTPUT);
     digitalWrite(_pin, LOW);
     delay(20);
-    digitalWrite(_pin, HIGH);
-    delayMicroseconds(30);
+    // INPUT_PULLUP отпускает DATA и удерживает линию в HIGH до ответа датчика.
     pinMode(_pin, INPUT_PULLUP);
 
-    uint32_t responseLowUs = pulseIn(_pin, LOW, 120UL);
-    uint32_t responseHighUs = pulseIn(_pin, HIGH, 120UL);
+    // Импульсы DHT11 идут без пауз. Последовательные pulseIn() здесь пропускают
+    // текущий импульс на ESP32, поэтому измеряем каждый ожидаемый уровень напрямую.
+    uint32_t responseLowUs = measurePulse(LOW, 150UL);
+    uint32_t responseHighUs = measurePulse(HIGH, 150UL);
     if (responseLowUs < 40UL || responseHighUs < 40UL) {
       _present = false;
       _valid = false;
@@ -462,8 +464,8 @@ public:
 
     uint8_t bytes[5] = {0, 0, 0, 0, 0};
     for (uint8_t i = 0; i < 40; ++i) {
-      uint32_t lowUs = pulseIn(_pin, LOW, 120UL);
-      uint32_t highUs = pulseIn(_pin, HIGH, 120UL);
+      uint32_t lowUs = measurePulse(LOW, 120UL);
+      uint32_t highUs = measurePulse(HIGH, 120UL);
       if (lowUs < 20UL || highUs < 10UL) {
         _valid = false;
         return false;
@@ -503,6 +505,20 @@ private:
   bool _valid = false;
   float _tempC = NAN;
   float _humPct = NAN;
+
+  // Ждёт начала pulse уровня level и измеряет его, не пропуская уже начавшийся pulse.
+  uint32_t measurePulse(uint8_t level, uint32_t timeoutUs) {
+    uint32_t waitStartUs = micros();
+    while (digitalRead(_pin) != level) {
+      if ((uint32_t)(micros() - waitStartUs) >= timeoutUs) return 0;
+    }
+
+    uint32_t pulseStartUs = micros();
+    while (digitalRead(_pin) == level) {
+      if ((uint32_t)(micros() - pulseStartUs) >= timeoutUs) return 0;
+    }
+    return (uint32_t)(micros() - pulseStartUs);
+  }
 };
 
 // ============================================================================

@@ -98,6 +98,16 @@ is no longer needed: the board is in section 5, already laid out and unrouted.)
 Every button header is `pin 1 = signal, pin 2 = GND`, so configure the four
 inputs as `INPUT_PULLUP` (pressed = LOW).
 
+### DHT11 on the current indoor firmware
+
+The PCB was laid out for an I2C sensor: `J_SENSOR` is **not** a DHT11 data
+connector. Its pins remain `1 = 3.3 V`, `2 = GND`, `3 = SCL/GPIO22`,
+`4 = SDA/GPIO21`. The indoor firmware reads DHT11 DATA on the ESP32 DevKit's
+free `D4` pad (**GPIO4**), so run a separate DATA wire from the sensor to that
+pad. Do not connect DATA to either `J_SENSOR.3` or `.4`. For a bare DHT11
+without an onboard pull-up, add **4.7–10 kΩ from DATA to 3.3 V**; never pull
+DATA up to 5 V.
+
 ### Power reservoir
 
 `C1` — **1000 µF / 10 V electrolytic**, straight across `+5V` and `GND` next to

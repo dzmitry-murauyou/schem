@@ -6,11 +6,13 @@
  *  Среда:      Arduino IDE (поддержка ESP32 Arduino Core 2.x и 3.x)
  *  Внешние библиотеки НЕ требуются (все драйверы I2C/DS1302/LCD встроенные).
  *
- *  Подключение выводов (согласно таблице 4.1 пояснительной записки и netlist):
- *    - I2C (100 кГц): SDA = GPIO21, SCL = GPIO22
- *        * AHT20 (0x38) — температура и влажность в помещении
- *        * BMP280 (0x76 / 0x77) — атмосферное давление
- *        * LCD 2004 с PCF8574 (автопоиск 0x27 / 0x3F) — дисплей 20x4
+ *  Подключение выводов соответствует текущей прошивке; перед сборкой сверить с PCB/netlist:
+ *    - LCD 2004 с PCF8574 по I2C (SDA = GPIO21, SCL = GPIO22, 0x27 / 0x3F)
+ *    - DHT11 — температура и влажность внутри, DATA = GPIO4 (D4)
+ *      (VCC 3.3 В, GND; SDA/SCL для DHT11 не используются)
+ *      На текущей плате J_SENSOR.1=3.3V, .2=GND, .3=SCL, .4=SDA:
+ *      питание можно взять с .1/.2, DATA отдельным проводом вести на GPIO4;
+ *      .3/.4 оставить неподключёнными к DHT11, LCD остаётся на I2C.
  *    - Часы DS1302 (3-проводной интерфейс):
  *        * RST (CE) = GPIO16
  *        * DAT (IO) = GPIO17
@@ -57,6 +59,7 @@
 // ============================================================================
 static const uint8_t PIN_I2C_SDA   = 21;
 static const uint8_t PIN_I2C_SCL   = 22;
+static const uint8_t PIN_DHT11     = 4;   // DHT11 DATA (GPIO4 / D4)
 
 static const uint8_t PIN_RTC_RST   = 16;
 static const uint8_t PIN_RTC_DAT   = 17;
@@ -82,20 +85,15 @@ static const uint8_t PIN_BTN_BACK  = 23;  // SB4 (перенесено с GPIO32
 
 // Тайминги и параметры
 static const uint32_t BLE_TIMEOUT_MS         = 180000UL;  // 180 с (согласно табл. 3.2 записки)
-static const uint32_t SENSOR_PERIOD_MS       = 2000UL;    // опрос AHT20/BMP280 каждые 2 с
+static const uint32_t SENSOR_PERIOD_MS       = 2000UL;    // DHT11 опрашивается раз в 2 с (не чаще 1 раза/с)
 static const uint32_t BLE_SCAN_TIME_S        = 10;        // окно неблокирующего BLE-скана (10 с с автоперезапуском)
 static const uint32_t STATS_SAVE_INTERVAL_MS = 600000UL;  // запись min/max статистики в NVS не чаще раз в 10 мин
-static const uint32_t PRESS_STEP_MS          = 300000UL;  // шаг истории барометра (5 мин)
-static const uint8_t  PRESS_HIST_LEN         = 37;        // 36 * 5 мин = 3 часа истории давления
-static const uint32_t CHART_STEP_MS          = 2700000UL; // шаг графика давления (45 мин)
-static const uint8_t  CHART_LEN              = 16;        // 16 * 45 мин = 12 часов для графика LCD
 static const uint32_t NIGHT_WAKE_MS          = 20000UL;   // пробуждение экрана в ночном режиме по кнопке (20 с)
 static const uint32_t AUTO_PAGE_INTERVAL_MS  = 8000UL;    // интервал автоперелистывания страниц в режиме Auto-Page
 static const uint32_t AUTO_PAGE_PAUSE_MS     = 30000UL;   // пауза автоперелистывания после ручного нажатия кнопки
 static const uint8_t  ALARM_SNOOZE_MIN       = 5;         // длительность отсрочки будильника (Snooze), мин
 static const uint32_t ALARM_MAX_RING_MS      = 180000UL;  // автоотключение будильника через 3 минуты
 static const uint8_t  OUT_HIST_LEN           = 12;        // история уличной температуры для расчёта тренда °C/ч
-static const uint32_t I2C_RECOVER_COOLDOWN_MS = 15000UL;  // пауза между автопопытками восстановления I2C-датчиков
 
 // ============================================================================
 //  2. ПОЛЬЗОВАТЕЛЬСКИЕ ТИПЫ И СТРУКТУРЫ (ОБЪЯВЛЕНЫ ДО ФУНКЦИЙ ДЛЯ ARDUINO IDE)
@@ -126,13 +124,22 @@ struct Settings {
   uint8_t nightEndHour;
   int8_t  inTempOffHalfC;   // поправка T в помещении в шагах по 0.5 °C (-20..+20)
   int8_t  inHumOffsetPct;   // поправка влажности в помещении в % (-25..+25)
-  int16_t altitudeM;        // высота над уровнем моря в м (0..3000)
   bool    hourChime;        // дневной мягкий сигнал начала часа
   bool    autoPage;         // автоперелистывание страниц главного экрана
   uint8_t ledBrightPct;     // программная яркость светодиодов HL1..HL3 в % (5..100)
 };
 
 struct Stats {
+  float minInT, maxInT;
+  float minInH, maxInH;
+  float minOutT, maxOutT;
+  float minOutH, maxOutH;
+  bool  hasIn;
+  bool  hasOut;
+};
+
+// Старый layout нужен только для однократного переноса сохранённых min/max из NVS.
+struct LegacyStatsWithPressure {
   float minInT, maxInT;
   float minInH, maxInH;
   float minPressMmHg, maxPressMmHg;
@@ -180,19 +187,6 @@ struct ButtonTracker {
   bool     allowRepeat;
 };
 
-struct ForecastInfo {
-  bool        valid;
-  bool        hasTrend;
-  bool        preliminary;
-  bool        stormWarn;
-  uint16_t    elapsedMin;
-  float       dp3hHpa;
-  float       pSeaHpa;
-  char        arrow;
-  const char* code4;
-  const char* desc;
-};
-
 struct VentInfo {
   bool        hasInDew;
   bool        hasOutData;
@@ -232,33 +226,55 @@ static uint8_t calcCrc8(const uint8_t* data, size_t len) {
 class Lcd2004I2C {
 public:
   bool begin() {
+    _lastRetryMs = millis();
     _addr = probeAddress();
     _present = (_addr != 0);
-    if (!_present) return false;
+    _lastProbeMs = millis();
+    if (!_present) {
+      invalidateCache();
+      return false;
+    }
 
     delay(50);
-    writeExpander(_backlight ? BL_BIT : 0x00);
+    if (!writeExpander(_backlight ? BL_BIT : 0x00)) return false;
     delay(20);
 
     // Стандартная последовательность инициализации HD44780 в 4-битном режиме
-    write4Bits(0x30);
+    if (!write4Bits(0x30)) return false;
     delayMicroseconds(4500);
-    write4Bits(0x30);
+    if (!write4Bits(0x30)) return false;
     delayMicroseconds(150);
-    write4Bits(0x30);
+    if (!write4Bits(0x30)) return false;
     delayMicroseconds(150);
-    write4Bits(0x20);
+    if (!write4Bits(0x20)) return false;
     delayMicroseconds(150);
 
-    command(0x28);  // 4-bit, 2+ lines, 5x8 font
-    command(0x08);  // Display OFF
-    clear();
-    command(0x06);  // Entry mode: increment
-    command(0x0C);  // Display ON, cursor OFF, blink OFF
+    if (!command(0x28)) return false;  // 4-bit, 2+ lines, 5x8 font
+    if (!command(0x08)) return false;  // Display OFF
+    if (!clear()) return false;
+    if (!command(0x06)) return false;  // Entry mode: increment
+    if (!command(0x0C)) return false;  // Display ON, cursor OFF, blink OFF
 
-    _sparkMode = false;
-    loadCustomChars();
-    return true;
+    if (!loadCustomChars()) return false;
+    _lastProbeMs = millis();
+    return _present;
+  }
+
+  // Проверка ACK I2C-адаптера раз в секунду и повторная инициализация
+  // после его отключения/возврата. Если отвечает PCF8574, но пропал контакт
+  // между адаптером и контроллером LCD, определить это по I2C нельзя.
+  bool service(uint32_t nowMs) {
+    if (_present) {
+      if ((uint32_t)(nowMs - _lastProbeMs) < 1000UL) return false;
+      _lastProbeMs = nowMs;
+      Wire.beginTransmission(_addr);
+      if (Wire.endTransmission() == 0) return false;
+      markUnavailable();
+    }
+
+    if ((uint32_t)(nowMs - _lastRetryMs) < 1000UL) return false;
+    _lastRetryMs = nowMs;
+    return begin();
   }
 
   bool isPresent() const { return _present; }
@@ -270,14 +286,15 @@ public:
   }
   bool getBacklight() const { return _backlight; }
 
-  void clear() {
+  bool clear() {
     for (uint8_t r = 0; r < 4; ++r) {
       memset(_cache[r], ' ', 20);
       _cache[r][20] = '\0';
     }
-    if (!_present) return;
-    command(0x01);
+    if (!_present) return false;
+    if (!command(0x01)) return false;
     delayMicroseconds(2000);
+    return _present;
   }
 
   void printLine(uint8_t row, const char* text) {
@@ -290,13 +307,14 @@ public:
     buf[20] = '\0';
 
     if (memcmp(_cache[row], buf, 20) == 0) return;  // без перерисовки неизменной строки
-    memcpy(_cache[row], buf, 21);
 
     static const uint8_t rowOffsets[4] = {0x00, 0x40, 0x14, 0x54};
-    command((uint8_t)(0x80 | rowOffsets[row]));
+    if (!command((uint8_t)(0x80 | rowOffsets[row]))) return;
     for (uint8_t i = 0; i < 20; ++i) {
-      writeChar((uint8_t)buf[i]);
+      if (!writeChar((uint8_t)buf[i])) return;
     }
+    // Кэшируем строку только после успешной отправки всех символов.
+    memcpy(_cache[row], buf, 21);
   }
 
   void fillTestPattern() {
@@ -318,6 +336,18 @@ private:
   bool _present = false;
   bool _backlight = true;
   char _cache[4][21] = {{0}};
+  uint32_t _lastProbeMs = 0;
+  uint32_t _lastRetryMs = 0;
+
+  void invalidateCache() {
+    memset(_cache, 0, sizeof(_cache));
+  }
+
+  void markUnavailable() {
+    _present = false;
+    _addr = 0;
+    invalidateCache();
+  }
 
   uint8_t probeAddress() {
     const uint8_t candidates[2] = {0x27, 0x3F};
@@ -328,40 +358,46 @@ private:
     return 0;
   }
 
-  void writeExpander(uint8_t data) {
+  bool writeExpander(uint8_t data) {
+    if (!_present || _addr == 0) return false;
     Wire.beginTransmission(_addr);
     Wire.write(data | (_backlight ? BL_BIT : 0x00));
-    Wire.endTransmission();
+    if (Wire.endTransmission() == 0) return true;
+    markUnavailable();
+    return false;
   }
 
-  void pulseEnable(uint8_t data) {
-    writeExpander((uint8_t)(data | EN_BIT));
+  bool pulseEnable(uint8_t data) {
+    if (!writeExpander((uint8_t)(data | EN_BIT))) return false;
     delayMicroseconds(1);
-    writeExpander((uint8_t)(data & ~EN_BIT));
+    if (!writeExpander((uint8_t)(data & ~EN_BIT))) return false;
     delayMicroseconds(40);
+    return true;
   }
 
-  void write4Bits(uint8_t value) {
-    writeExpander(value);
-    pulseEnable(value);
+  bool write4Bits(uint8_t value) {
+    return writeExpander(value) && pulseEnable(value);
   }
 
-  void send(uint8_t value, uint8_t mode) {
+  bool send(uint8_t value, uint8_t mode) {
     uint8_t highNib = (uint8_t)(value & 0xF0);
     uint8_t lowNib  = (uint8_t)((value << 4) & 0xF0);
-    write4Bits((uint8_t)(highNib | mode));
-    write4Bits((uint8_t)(lowNib | mode));
+    if (!write4Bits((uint8_t)(highNib | mode))) return false;
+    return write4Bits((uint8_t)(lowNib | mode));
   }
 
-  void command(uint8_t cmd) { send(cmd, 0x00); }
-  void writeChar(uint8_t ch) { send(ch, RS_BIT); }
+  bool command(uint8_t cmd) { return send(cmd, 0x00); }
+  bool writeChar(uint8_t ch) { return send(ch, RS_BIT); }
 
-  void createChar(uint8_t slot, const uint8_t charmap[8]) {
-    command((uint8_t)(0x40 | ((slot & 0x07) << 3)));
-    for (uint8_t i = 0; i < 8; ++i) writeChar(charmap[i]);
+  bool createChar(uint8_t slot, const uint8_t charmap[8]) {
+    if (!command((uint8_t)(0x40 | ((slot & 0x07) << 3)))) return false;
+    for (uint8_t i = 0; i < 8; ++i) {
+      if (!writeChar(charmap[i])) return false;
+    }
+    return true;
   }
 
-  void loadCustomChars() {
+  bool loadCustomChars() {
     // \x01: символ градуса °
     static const uint8_t degGlyph[8]  = {0x06, 0x09, 0x09, 0x06, 0x00, 0x00, 0x00, 0x00};
     // \x02: антенна BLE
@@ -370,441 +406,103 @@ private:
     static const uint8_t bellGlyph[8] = {0x04, 0x0E, 0x0E, 0x0E, 0x1F, 0x00, 0x04, 0x00};
     // \x04: стрелка курсора меню >
     static const uint8_t arrGlyph[8]  = {0x08, 0x0C, 0x0E, 0x0F, 0x0E, 0x0C, 0x08, 0x00};
-    // \x05: тренд давления вверх-вправо (рост)
+    // \x05: тренд наружной температуры вверх-вправо (рост)
     static const uint8_t upTrGlyph[8] = {0x00, 0x0F, 0x03, 0x05, 0x09, 0x10, 0x00, 0x00};
-    // \x06: тренд давления вниз-вправо (падение)
+    // \x06: тренд наружной температуры вниз-вправо (падение)
     static const uint8_t dnTrGlyph[8] = {0x00, 0x10, 0x09, 0x05, 0x03, 0x0F, 0x00, 0x00};
-    // \x07: стабильное давление ->
+    // \x07: стабильная наружная температура ->
     static const uint8_t stTrGlyph[8] = {0x00, 0x04, 0x02, 0x1F, 0x02, 0x04, 0x00, 0x00};
 
-    createChar(1, degGlyph);
-    createChar(2, bleGlyph);
-    createChar(3, bellGlyph);
-    createChar(4, arrGlyph);
-    createChar(5, upTrGlyph);
-    createChar(6, dnTrGlyph);
-    createChar(7, stTrGlyph);
-    command(0x80);
+    if (!createChar(1, degGlyph)) return false;
+    if (!createChar(2, bleGlyph)) return false;
+    if (!createChar(3, bellGlyph)) return false;
+    if (!createChar(4, arrGlyph)) return false;
+    if (!createChar(5, upTrGlyph)) return false;
+    if (!createChar(6, dnTrGlyph)) return false;
+    if (!createChar(7, stTrGlyph)) return false;
+    return command(0x80);
   }
 
-  void loadSparkChars() {
-    // Слоты \x01..\x07 — столбики высотой 1..7 пикселей (8-й уровень = встроенный \xFF)
-    for (uint8_t h = 1; h <= 7; ++h) {
-      uint8_t glyph[8] = {0};
-      for (uint8_t r = (uint8_t)(8 - h); r < 8; ++r) {
-        glyph[r] = 0x1F;
-      }
-      createChar(h, glyph);
-    }
-    command(0x80);
-  }
 
-public:
-  void setSparkCharset(bool enable) {
-    if (!_present || _sparkMode == enable) return;
-    _sparkMode = enable;
-    if (enable) loadSparkChars();
-    else        loadCustomChars();
-    memset(_cache, 0, sizeof(_cache));
-  }
-
-private:
-  bool _sparkMode = false;
 };
 
 // ============================================================================
-//  4. ДРАЙВЕР ДАТЧИКА AHT20 (I2C 0x38, НЕБЛОКИРУЮЩИЙ ОПРОС)
+//  4. ДРАЙВЕР DHT11 (ОДНОПРОВОДНЫЙ DATA, GPIO4)
 // ============================================================================
-class Aht20Sensor {
+class Dht11Sensor {
 public:
-  static const uint8_t I2C_ADDR = 0x38;
-
-  bool begin() {
-    delay(40);
-    Wire.beginTransmission(I2C_ADDR);
-    if (Wire.endTransmission() != 0) {
-      _present = false;
-      return false;
-    }
-    _present = true;
-    uint8_t st = readStatus();
-    if ((st & 0x08) == 0) {
-      Wire.beginTransmission(I2C_ADDR);
-      Wire.write(0xBE);
-      Wire.write(0x08);
-      Wire.write(0x00);
-      Wire.endTransmission();
-      delay(10);
-    }
-    return true;
-  }
-
-  bool isPresent() const { return _present; }
-
-  bool trigger() {
-    if (!_present) return false;
-    Wire.beginTransmission(I2C_ADDR);
-    Wire.write(0xAC);
-    Wire.write(0x33);
-    Wire.write(0x00);
-    if (Wire.endTransmission() != 0) {
-      _valid = false;
-      return false;
-    }
-    _measuring = true;
-    _triggerMs = millis();
-    return true;
-  }
-
-  // Возвращает true, когда новое измерение завершено (через >= 85 мс после trigger)
-  bool poll(float& outTemp, float& outHum) {
-    if (!_measuring) return false;
-    if (millis() - _triggerMs < 85UL) return false;
-
-    uint8_t d[7] = {0};
-    uint8_t n = Wire.requestFrom((uint8_t)I2C_ADDR, (uint8_t)7);
-    if (n < 7) {
-      if (millis() - _triggerMs > 150UL) {
-        _measuring = false;
-        _valid = false;
-      }
-      return false;
-    }
-    for (uint8_t i = 0; i < 7; ++i) d[i] = Wire.read();
-
-    if (d[0] & 0x80) {  // датчик ещё занят
-      if (millis() - _triggerMs > 150UL) {
-        _measuring = false;
-        _valid = false;
-      }
-      return false;
-    }
-    _measuring = false;
-
-    if (calcCrc8(d, 6) != d[6]) {
-      _valid = false;
-      return false;
-    }
-
-    uint32_t rawH = ((uint32_t)d[1] << 12) | ((uint32_t)d[2] << 4) | ((uint32_t)(d[3] >> 4));
-    uint32_t rawT = (((uint32_t)(d[3] & 0x0F)) << 16) | ((uint32_t)d[4] << 8) | (uint32_t)d[5];
-
-    float hum  = (float)rawH * 100.0f / 1048576.0f;
-    float temp = (float)rawT * 200.0f / 1048576.0f - 50.0f;
-
-    if (hum < 0.0f) hum = 0.0f;
-    if (hum > 100.0f) hum = 100.0f;
-    if (temp < -40.0f || temp > 85.0f) {
-      _valid = false;
-      return false;
-    }
-
-    _temp = temp;
-    _hum  = hum;
-    _valid = true;
-    outTemp = _temp;
-    outHum  = _hum;
-    return true;
-  }
-
-  bool isMeasuring() const { return _measuring; }
-  bool isValid() const { return _valid; }
-
-private:
-  bool _present = false;
-  bool _measuring = false;
-  bool _valid = false;
-  uint32_t _triggerMs = 0;
-  float _temp = NAN;
-  float _hum  = NAN;
-
-  uint8_t readStatus() {
-    Wire.beginTransmission(I2C_ADDR);
-    Wire.write(0x71);
-    if (Wire.endTransmission() != 0) return 0;
-    if (Wire.requestFrom((uint8_t)I2C_ADDR, (uint8_t)1) < 1) return 0;
-    return Wire.read();
-  }
-};
-
-// ============================================================================
-//  5. ДРАЙВЕР БАРОМЕТРА BMP280 (I2C 0x76 ИЛИ 0x77)
-// ============================================================================
-class Bmp280Sensor {
-public:
-  bool begin() {
-    const uint8_t addrs[2] = {0x76, 0x77};
-    _addr = 0;
-    _chipId = 0;
+  bool begin(uint8_t pin) {
+    _pin = pin;
+    pinMode(_pin, INPUT_PULLUP);
+    _present = false;
     _valid = false;
-    for (uint8_t a : addrs) {
-      uint8_t id = read8(a, 0xD0);
-      if (id == 0x58 || id == 0x60) {  // 0x58 = BMP280, 0x60 = BME280
-        _addr = a;
-        _chipId = id;
-        break;
-      }
-    }
-    if (_addr == 0) {
+    return true;
+  }
+
+  // DHT11: стартовый импульс хоста, ответ датчика, 40 бит и checksum.
+  // Вызывать не чаще одного раза в секунду; основной цикл опрашивает раз в 2 с.
+  bool read(float& outTempC, float& outHumPct) {
+    if (_pin == 0xFF) return false;
+
+    pinMode(_pin, OUTPUT);
+    digitalWrite(_pin, LOW);
+    delay(20);
+    digitalWrite(_pin, HIGH);
+    delayMicroseconds(30);
+    pinMode(_pin, INPUT_PULLUP);
+
+    uint32_t responseLowUs = pulseIn(_pin, LOW, 120UL);
+    uint32_t responseHighUs = pulseIn(_pin, HIGH, 120UL);
+    if (responseLowUs < 40UL || responseHighUs < 40UL) {
       _present = false;
+      _valid = false;
       return false;
     }
     _present = true;
 
-    // Мягкий сброс и ожидание завершения копирования калибровки из NVM (status.im_update == 0)
-    if (!write8(0xE0, 0xB6)) {
-      return false;
+    uint8_t bytes[5] = {0, 0, 0, 0, 0};
+    for (uint8_t i = 0; i < 40; ++i) {
+      uint32_t lowUs = pulseIn(_pin, LOW, 120UL);
+      uint32_t highUs = pulseIn(_pin, HIGH, 120UL);
+      if (lowUs < 20UL || highUs < 10UL) {
+        _valid = false;
+        return false;
+      }
+      bytes[i / 8] <<= 1;
+      if (highUs > 45UL) bytes[i / 8] |= 1;
     }
-    delay(5);
-    uint32_t rstWaitMs = millis();
-    while ((read8(_addr, 0xF3) & 0x01) != 0 && (millis() - rstWaitMs) < 50UL) {
-      delay(2);
-    }
-    delay(5);
 
-    // Пословное чтение калибровки (0x88..0x9F) как в Adafruit_BMP280 + двойная сверка:
-    // на ряде модулей 24-байтный burst read искажает часть коэффициентов, что сбивает давление.
-    uint16_t w1[12] = {0};
-    uint16_t w2[12] = {0};
-    bool calOk = false;
-    for (uint8_t attempt = 0; attempt < 5; ++attempt) {
-      if (!readCalWords(w1)) {
-        delay(5);
-        continue;
-      }
-      delay(2);
-      if (!readCalWords(w2)) {
-        delay(5);
-        continue;
-      }
-      bool same = true;
-      for (uint8_t i = 0; i < 12; ++i) {
-        if (w1[i] != w2[i]) {
-          same = false;
-          break;
-        }
-      }
-      if (!same) {
-        delay(5);
-        continue;
-      }
-      bool sane = (w1[0] != 0 && w1[0] != 0xFFFFU &&
-                   w1[3] != 0 && w1[3] != 0xFFFFU &&
-                   (w1[1] != 0 || w1[2] != 0) &&
-                   (w1[4] != 0 || w1[5] != 0));
-      if (sane) {
-        calOk = true;
-        break;
-      }
-      delay(5);
-    }
-    if (!calOk) {
+    uint8_t checksum = (uint8_t)(bytes[0] + bytes[1] + bytes[2] + bytes[3]);
+    if (checksum != bytes[4]) {
+      _valid = false;
       return false;
     }
 
-    _digT1 = (uint16_t)w1[0];
-    _digT2 = (int16_t)w1[1];
-    _digT3 = (int16_t)w1[2];
-    _digP1 = (uint16_t)w1[3];
-    _digP2 = (int16_t)w1[4];
-    _digP3 = (int16_t)w1[5];
-    _digP4 = (int16_t)w1[6];
-    _digP5 = (int16_t)w1[7];
-    _digP6 = (int16_t)w1[8];
-    _digP7 = (int16_t)w1[9];
-    _digP8 = (int16_t)w1[10];
-    _digP9 = (int16_t)w1[11];
-
-    // Согласно даташиту Bosch (разд. 4.3.5), регистр config (0xF5) надёжно записывается только в Sleep mode
-    if (!applyConfig()) {
+    float humidity = (float)bytes[0] + (float)bytes[1] * 0.1f;
+    float temperature = (float)bytes[2] + (float)(bytes[3] & 0x7F) * 0.1f;
+    if (bytes[3] & 0x80) temperature = -temperature;
+    if (humidity > 100.0f || temperature < -10.0f || temperature > 60.0f) {
+      _valid = false;
       return false;
     }
 
-    // Дождаться окончания первого преобразования (osrs_t=x2, osrs_p=x16 -> до ~43 мс)
-    delay(45);
-    uint32_t measWaitMs = millis();
-    while ((read8(_addr, 0xF3) & 0x08) != 0 && (millis() - measWaitMs) < 100UL) {
-      delay(5);
-    }
+    _tempC = temperature;
+    _humPct = humidity;
+    _valid = true;
+    outTempC = _tempC;
+    outHumPct = _humPct;
     return true;
   }
 
   bool isPresent() const { return _present; }
-  uint8_t address() const { return _addr; }
-  uint8_t chipId() const { return _chipId; }
-
-  bool read(float& outTempC, float& outPressHpa, float& outPressMmHg) {
-    if (!_present || _digT1 == 0 || _digP1 == 0) return false;
-    uint8_t d[6] = {0};
-    if (!readBytes(0xF7, d, 6)) {
-      _valid = false;
-      return false;
-    }
-
-    int32_t adcP = ((int32_t)d[0] << 12) | ((int32_t)d[1] << 4) | ((int32_t)d[2] >> 4);
-    int32_t adcT = ((int32_t)d[3] << 12) | ((int32_t)d[4] << 4) | ((int32_t)d[5] >> 4);
-    _lastAdcP = adcP;
-    _lastAdcT = adcT;
-
-    if (adcP == 0x80000 || adcT == 0x80000 ||
-        adcP <= 0 || adcT <= 0 ||
-        adcP >= 0xFFFFF || adcT >= 0xFFFFF) {
-      // Если датчик сбросился в Sleep mode — переинициализируем рабочие регистры
-      _ctrlMeas = read8(_addr, 0xF4);
-      if ((_ctrlMeas & 0x03) == 0) {
-        applyConfig();
-      }
-      _valid = false;
-      return false;
-    }
-
-    // Расчёт температуры (Bosch compensation)
-    int32_t var1 = ((((adcT >> 3) - ((int32_t)_digT1 << 1))) * ((int32_t)_digT2)) >> 11;
-    int32_t var2 = (((((adcT >> 4) - ((int32_t)_digT1)) * ((adcT >> 4) - ((int32_t)_digT1))) >> 12) *
-                    ((int32_t)_digT3)) >> 14;
-    int32_t tFine = var1 + var2;
-    float tempC = ((tFine * 5 + 128) >> 8) / 100.0f;
-
-    // Расчёт давления (64-битная формула Bosch без левых сдвигов отрицательных чисел)
-    int64_t pVar1 = ((int64_t)tFine) - 128000;
-    int64_t pVar2 = pVar1 * pVar1 * (int64_t)_digP6;
-    pVar2 = pVar2 + ((pVar1 * (int64_t)_digP5) * 131072LL);
-    pVar2 = pVar2 + (((int64_t)_digP4) * 34359738368LL);
-    pVar1 = ((pVar1 * pVar1 * (int64_t)_digP3) >> 8) + ((pVar1 * (int64_t)_digP2) * 4096LL);
-    pVar1 = (((((int64_t)1) << 47) + pVar1) * ((int64_t)_digP1)) >> 33;
-    if (pVar1 == 0) {
-      _valid = false;
-      return false;
-    }
-
-    int64_t p = 1048576 - adcP;
-    p = (((p << 31) - pVar2) * 3125) / pVar1;
-    pVar1 = (((int64_t)_digP9) * (p >> 13) * (p >> 13)) >> 25;
-    pVar2 = (((int64_t)_digP8) * p) >> 19;
-    p = ((p + pVar1 + pVar2) >> 8) + (((int64_t)_digP7) * 16LL);
-
-    float pa = (float)p / 256.0f;
-    float hpa = pa / 100.0f;
-    float mmhg = pa * 0.00750062f;
-
-    _lastTempC = tempC;
-    _lastPressHpa = hpa;
-    _lastPressMm = mmhg;
-
-    if (tempC < -45.0f || tempC > 85.0f || hpa < 300.0f || hpa > 1100.0f) {
-      _valid = false;
-      return false;
-    }
-
-    _valid = true;
-    outTempC = tempC;
-    outPressHpa = hpa;
-    outPressMmHg = mmhg;
-    return true;
-  }
-
   bool isValid() const { return _valid; }
-  uint16_t digT1() const { return _digT1; }
-  int16_t  digT2() const { return _digT2; }
-  int16_t  digT3() const { return _digT3; }
-  uint16_t digP1() const { return _digP1; }
-  int16_t  digP2() const { return _digP2; }
-  int16_t  digP3() const { return _digP3; }
-  int16_t  digP4() const { return _digP4; }
-  int16_t  digP5() const { return _digP5; }
-  int16_t  digP6() const { return _digP6; }
-  int16_t  digP7() const { return _digP7; }
-  int16_t  digP8() const { return _digP8; }
-  int16_t  digP9() const { return _digP9; }
-  uint8_t  ctrlMeas()  const { return _ctrlMeas; }
-  uint8_t  configReg() const { return _configReg; }
-  int32_t  lastAdcP()  const { return _lastAdcP; }
-  int32_t  lastAdcT()  const { return _lastAdcT; }
-  float    lastTempC() const { return _lastTempC; }
 
 private:
-  uint8_t _addr = 0;
-  uint8_t _chipId = 0;
+  uint8_t _pin = 0xFF;
   bool _present = false;
   bool _valid = false;
-
-  uint16_t _digT1 = 0;
-  int16_t  _digT2 = 0, _digT3 = 0;
-  uint16_t _digP1 = 0;
-  int16_t  _digP2 = 0, _digP3 = 0, _digP4 = 0, _digP5 = 0;
-  int16_t  _digP6 = 0, _digP7 = 0, _digP8 = 0, _digP9 = 0;
-
-  uint8_t _ctrlMeas = 0;
-  uint8_t _configReg = 0;
-  int32_t _lastAdcP = 0;
-  int32_t _lastAdcT = 0;
-  float   _lastTempC = NAN;
-  float   _lastPressHpa = NAN;
-  float   _lastPressMm = NAN;
-
-  bool applyConfig() {
-    // 1. Sleep mode; 2. t_sb=500ms(100), IIR=4(010), reserved=00 -> 0x88; 3. osrs_t=x2, osrs_p=x16, normal -> 0x57
-    if (!write8(0xF4, 0x00)) return false;
-    delay(2);
-    if (!write8(0xF5, 0x88)) return false;
-    if (!write8(0xF4, 0x57)) return false;
-    delay(2);
-    _configReg = read8(_addr, 0xF5);
-    _ctrlMeas  = read8(_addr, 0xF4);
-    return (_ctrlMeas & 0x03) == 0x03;
-  }
-
-  bool readCalWords(uint16_t words[12]) {
-    for (uint8_t i = 0; i < 12; ++i) {
-      if (!read16Le((uint8_t)(0x88 + i * 2), words[i])) return false;
-    }
-    return true;
-  }
-
-  bool readBytesAddr(uint8_t addr, uint8_t reg, uint8_t* buf, size_t len) {
-    // Пробуем стандартный Repeated Start (sendStop=false), затем STOP+START для клонов
-    for (uint8_t mode = 0; mode < 2; ++mode) {
-      bool sendStop = (mode == 1);
-      Wire.beginTransmission(addr);
-      Wire.write(reg);
-      if (Wire.endTransmission(sendStop) != 0) continue;
-      size_t got = Wire.requestFrom((uint8_t)addr, (size_t)len, true);
-      if (got >= len && Wire.available() >= (int)len) {
-        for (size_t i = 0; i < len; ++i) buf[i] = (uint8_t)Wire.read();
-        while (Wire.available() > 0) (void)Wire.read();
-        return true;
-      }
-      while (Wire.available() > 0) (void)Wire.read();
-    }
-    return false;
-  }
-
-  uint8_t read8(uint8_t addr, uint8_t reg) {
-    uint8_t v = 0;
-    return readBytesAddr(addr, reg, &v, 1) ? v : 0;
-  }
-
-  bool read16Le(uint8_t reg, uint16_t& outVal) {
-    uint8_t b[2] = {0, 0};
-    if (!readBytes(_addr, reg, b, 2)) return false;
-    outVal = (uint16_t)(b[0] | ((uint16_t)b[1] << 8));
-    return true;
-  }
-
-  bool write8(uint8_t reg, uint8_t val) {
-    Wire.beginTransmission(_addr);
-    Wire.write(reg);
-    Wire.write(val);
-    return Wire.endTransmission() == 0;
-  }
-
-  bool readBytes(uint8_t reg, uint8_t* buf, size_t len) {
-    return readBytesAddr(_addr, reg, buf, len);
-  }
-
-  bool readBytes(uint8_t addr, uint8_t reg, uint8_t* buf, size_t len) {
-    return readBytesAddr(addr, reg, buf, len);
-  }
+  float _tempC = NAN;
+  float _humPct = NAN;
 };
 
 // ============================================================================
@@ -935,10 +633,9 @@ private:
 // ============================================================================
 //  8. ГЛОБАЛЬНЫЕ ОБЪЕКТЫ И СОСТОЯНИЕ СИСТЕМЫ
 // ============================================================================
-Lcd2004I2C   lcd;
-Aht20Sensor  aht20;
-Bmp280Sensor bmp280;
-Ds1302Rtc    rtc;
+Lcd2004I2C  lcd;
+Dht11Sensor dht11;
+Ds1302Rtc   rtc;
 Preferences  prefs;
 
 Settings cfg{};
@@ -956,8 +653,6 @@ float rawInTempC  = NAN;
 float rawInHumPct = NAN;
 float inTempC     = NAN;
 float inHumPct    = NAN;
-float inPressHpa  = NAN;
-float inPressMm   = NAN;
 
 // Состояние интерфейса
 ScreenState screen = SCR_MAIN;
@@ -1016,33 +711,12 @@ uint8_t  i2cSclBoot          = 1;
 uint8_t  i2cSdaPost          = 1;
 uint8_t  i2cSclPost          = 1;
 char     i2cScanList[40]     = "none";
-uint8_t  ahtFailStreak       = 0;
-uint8_t  bmpFailStreak       = 0;
-uint32_t lastI2cRecoverMs    = 0;
 uint32_t lastUserActionMs    = 0;
 uint32_t lastAutoPageMs      = 0;
 
-// Буфер барометрической истории (3 часа с шагом 5 минут) для прогноза погоды
-float    pressSmoothHpa                  = NAN;
-float    pressHist[PRESS_HIST_LEN]       = {0};
-uint8_t  pressHistHead                   = 0;
-uint8_t  pressHistCount                  = 0;
-uint32_t pressLastStepMs                 = 0;
-double   pressBinSum                     = 0.0;
-uint16_t pressBinCnt                     = 0;
-
-// Буфер графика давления за 12 часов (16 точек по 45 минут в мм рт. ст.)
-float    chartHist[CHART_LEN]            = {0};
-uint8_t  chartHead                       = 0;
-uint8_t  chartCount                      = 0;
-uint32_t chartLastStepMs                 = 0;
-double   chartBinSumMm                   = 0.0;
-uint16_t chartBinCnt                     = 0;
-
-// Ночной режим и оповещение о шторме
+// Ночной режим
 uint32_t nightWakeUntilMs                = 0;
 bool     prevInNightMode                 = false;
-bool     stormBeepPlayed                 = false;
 
 // Буфер истории уличной температуры (для тренда °C/ч)
 OutTempSample outTempHist[OUT_HIST_LEN]  = {};
@@ -1224,11 +898,9 @@ static bool startBleScanCycle() {
 static void resetStatsData() {
   stats.minInT = 999.0f;      stats.maxInT = -999.0f;
   stats.minInH = 999.0f;      stats.maxInH = -999.0f;
-  stats.minPressMmHg = 9999;  stats.maxPressMmHg = 0;
   stats.minOutT = 999.0f;     stats.maxOutT = -999.0f;
   stats.minOutH = 999.0f;     stats.maxOutH = -999.0f;
   stats.hasIn = false;
-  stats.hasPress = false;
   stats.hasOut = false;
 }
 
@@ -1250,7 +922,6 @@ static void saveSettings() {
   prefs.putUChar("n_eh",    cfg.nightEndHour);
   prefs.putShort("t_off",   (int16_t)cfg.inTempOffHalfC);
   prefs.putShort("h_off",   (int16_t)cfg.inHumOffsetPct);
-  prefs.putShort("alt_m",   cfg.altitudeM);
   prefs.putBool("chime",    cfg.hourChime);
   prefs.putBool("autopg",   cfg.autoPage);
   prefs.putUChar("led_pct", cfg.ledBrightPct);
@@ -1283,7 +954,6 @@ static void loadNvs() {
   cfg.nightEndHour     = prefs.getUChar("n_eh", 7);
   cfg.inTempOffHalfC   = (int8_t)constrain((int)prefs.getShort("t_off", 0), -20, 20);
   cfg.inHumOffsetPct   = (int8_t)constrain((int)prefs.getShort("h_off", 0), -25, 25);
-  cfg.altitudeM        = (int16_t)constrain((int)prefs.getShort("alt_m", 0), 0, 3000);
   cfg.hourChime        = prefs.getBool("chime", false);
   cfg.autoPage         = prefs.getBool("autopg", false);
   cfg.ledBrightPct     = (uint8_t)constrain((int)prefs.getUChar("led_pct", 25), 5, 100);
@@ -1291,8 +961,24 @@ static void loadNvs() {
   if (cfg.nightEndHour   > 23) cfg.nightEndHour   = 7;
 
   resetStatsData();
-  if (prefs.getBytesLength("stats") == sizeof(stats)) {
+  size_t savedStatsLen = prefs.getBytesLength("stats");
+  if (savedStatsLen == sizeof(stats)) {
     prefs.getBytes("stats", &stats, sizeof(stats));
+  } else if (savedStatsLen == sizeof(LegacyStatsWithPressure)) {
+    LegacyStatsWithPressure oldStats{};
+    if (prefs.getBytes("stats", &oldStats, sizeof(oldStats)) == sizeof(oldStats)) {
+      stats.minInT = oldStats.minInT;
+      stats.maxInT = oldStats.maxInT;
+      stats.minInH = oldStats.minInH;
+      stats.maxInH = oldStats.maxInH;
+      stats.minOutT = oldStats.minOutT;
+      stats.maxOutT = oldStats.maxOutT;
+      stats.minOutH = oldStats.minOutH;
+      stats.maxOutH = oldStats.maxOutH;
+      stats.hasIn = oldStats.hasIn;
+      stats.hasOut = oldStats.hasOut;
+      statsDirty = true;
+    }
   }
   prefs.end();
 }
@@ -1398,193 +1084,21 @@ static uint8_t daysInMonth(uint8_t m, uint16_t y) {
 }
 
 static void updateIndoorStats() {
-  if (!isnan(inTempC) && !isnan(inHumPct)) {
-    if (!stats.hasIn || inTempC < stats.minInT) { stats.minInT = inTempC; statsDirty = true; }
-    if (!stats.hasIn || inTempC > stats.maxInT) { stats.maxInT = inTempC; statsDirty = true; }
-    if (!stats.hasIn || inHumPct < stats.minInH) { stats.minInH = inHumPct; statsDirty = true; }
-    if (!stats.hasIn || inHumPct > stats.maxInH) { stats.maxInH = inHumPct; statsDirty = true; }
-    stats.hasIn = true;
-  }
-  if (!isnan(inPressMm)) {
-    if (!stats.hasPress || inPressMm < stats.minPressMmHg) { stats.minPressMmHg = inPressMm; statsDirty = true; }
-    if (!stats.hasPress || inPressMm > stats.maxPressMmHg) { stats.maxPressMmHg = inPressMm; statsDirty = true; }
-    stats.hasPress = true;
-  }
+  if (isnan(inTempC) || isnan(inHumPct)) return;
+  if (!stats.hasIn || inTempC < stats.minInT) { stats.minInT = inTempC; statsDirty = true; }
+  if (!stats.hasIn || inTempC > stats.maxInT) { stats.maxInT = inTempC; statsDirty = true; }
+  if (!stats.hasIn || inHumPct < stats.minInH) { stats.minInH = inHumPct; statsDirty = true; }
+  if (!stats.hasIn || inHumPct > stats.maxInH) { stats.maxInH = inHumPct; statsDirty = true; }
+  stats.hasIn = true;
 }
 
 static void applyCalibration() {
-  if (!isnan(rawInTempC)) {
-    inTempC = rawInTempC + (float)cfg.inTempOffHalfC * 0.5f;
-  }
-  if (!isnan(rawInHumPct)) {
-    inHumPct = constrain(rawInHumPct + (float)cfg.inHumOffsetPct, 0.0f, 100.0f);
-  }
-}
-
-static float calcSeaLevelPressureHpa(float pAbsHpa, int16_t altM) {
-  if (isnan(pAbsHpa) || altM <= 0) return pAbsHpa;
-  float ratio = 1.0f - ((float)altM / 44330.0f);
-  if (ratio <= 0.1f) return pAbsHpa;
-  return pAbsHpa / powf(ratio, 5.255f);
-}
-
-static void recordPressureSample(float pHpa, uint32_t now) {
-  if (isnan(pHpa)) return;
-  if (isnan(pressSmoothHpa)) {
-    pressSmoothHpa = pHpa;
-  } else {
-    pressSmoothHpa = 0.75f * pressSmoothHpa + 0.25f * pHpa;
-  }
-
-  float pMm = pHpa * 0.750062f;
-
-  if (pressHistCount == 0) {
-    pressHist[0] = pressSmoothHpa;
-    pressHistHead = 1;
-    pressHistCount = 1;
-    pressLastStepMs = now;
-    pressBinSum = 0.0;
-    pressBinCnt = 0;
-
-    chartHist[0] = pressSmoothHpa * 0.750062f;
-    chartHead = 1;
-    chartCount = 1;
-    chartLastStepMs = now;
-    chartBinSumMm = 0.0;
-    chartBinCnt = 0;
-    return;
-  }
-
-  pressBinSum += (double)pHpa;
-  pressBinCnt++;
-  chartBinSumMm += (double)pMm;
-  chartBinCnt++;
-
-  if ((now - pressLastStepMs) >= PRESS_STEP_MS) {
-    float avg = (pressBinCnt > 0) ? (float)(pressBinSum / (double)pressBinCnt) : pressSmoothHpa;
-    pressHist[pressHistHead] = avg;
-    pressHistHead = (uint8_t)((pressHistHead + 1) % PRESS_HIST_LEN);
-    if (pressHistCount < PRESS_HIST_LEN) pressHistCount++;
-    pressLastStepMs = now;
-    pressBinSum = 0.0;
-    pressBinCnt = 0;
-  }
-
-  if ((now - chartLastStepMs) >= CHART_STEP_MS) {
-    float avgMm = (chartBinCnt > 0) ? (float)(chartBinSumMm / (double)chartBinCnt) : (pressSmoothHpa * 0.750062f);
-    chartHist[chartHead] = avgMm;
-    chartHead = (uint8_t)((chartHead + 1) % CHART_LEN);
-    if (chartCount < CHART_LEN) chartCount++;
-    chartLastStepMs = now;
-    chartBinSumMm = 0.0;
-    chartBinCnt = 0;
-  }
-}
-
-static ForecastInfo computeForecast(uint32_t now) {
-  ForecastInfo fc{};
-  if (pressHistCount == 0 || isnan(pressSmoothHpa)) {
-    fc.valid = false;
-    fc.hasTrend = false;
-    fc.preliminary = true;
-    fc.stormWarn = false;
-    fc.elapsedMin = 0;
-    fc.dp3hHpa = 0.0f;
-    fc.pSeaHpa = NAN;
-    fc.arrow = ' ';
-    fc.code4 = "----";
-    fc.desc = "No BMP280!";
-    return fc;
-  }
-
-  fc.valid = true;
-  float pSea = calcSeaLevelPressureHpa(pressSmoothHpa, cfg.altitudeM);
-  fc.pSeaHpa = pSea;
-
-  uint32_t binMs = now - pressLastStepMs;
-  if (binMs > PRESS_STEP_MS) binMs = PRESS_STEP_MS;
-  float spanMin = (float)(pressHistCount - 1) * 5.0f + (float)binMs / 60000.0f;
-  fc.elapsedMin = (spanMin >= 180.0f) ? 180 : (uint16_t)spanMin;
-
-  if (spanMin < 15.0f) {
-    fc.hasTrend = false;
-    fc.preliminary = true;
-    fc.stormWarn = false;
-    fc.dp3hHpa = 0.0f;
-    fc.arrow = '\x07';
-    fc.code4 = "WAIT";
-    fc.desc = "Collecting...";
-    return fc;
-  }
-
-  uint8_t oldestIdx = (pressHistCount < PRESS_HIST_LEN) ? 0 : pressHistHead;
-  float rawDelta = pressSmoothHpa - pressHist[oldestIdx];
-  if (spanMin < 60.0f && fabsf(rawDelta) < 0.35f) {
-    fc.dp3hHpa = 0.0f;
-  } else {
-    fc.dp3hHpa = constrain(rawDelta * (180.0f / spanMin), -15.0f, 15.0f);
-  }
-  fc.hasTrend = true;
-  fc.preliminary = (spanMin < 170.0f);
-  fc.stormWarn = (fc.dp3hHpa <= -5.0f) && (spanMin >= 45.0f || rawDelta <= -2.0f);
-
-  // Комбинированный алгоритм Замбретти: учитываем deltaP/3h, приведённое давление P0 и сезон
-  bool summer = (rtcValid && nowDt.month >= 4 && nowDt.month <= 9);
-  float seasAdj = summer ? -1.5f : 1.5f;
-
-  if (fc.dp3hHpa <= -5.0f) {
-    fc.arrow = '\x06';
-    fc.code4 = "STRM";
-    fc.desc  = "Storm! FastDrop";
-  } else if (fc.dp3hHpa <= -2.8f) {
-    fc.arrow = '\x06';
-    fc.code4 = "RAIN";
-    fc.desc  = (pSea < 1004.0f + seasAdj) ? "Stormy / Rain" : "Rain / Bad Wx";
-  } else if (fc.dp3hHpa <= -1.3f) {
-    fc.arrow = '\x06';
-    if (pSea >= 1022.0f + seasAdj) {
-      fc.code4 = "CLDY";
-      fc.desc  = "Cloudy / Dry";
-    } else if (pSea >= 1007.0f + seasAdj) {
-      fc.code4 = "CLDY";
-      fc.desc  = "Cloudy/RainSoon";
-    } else {
-      fc.code4 = "RAIN";
-      fc.desc  = "Showers / Rain";
-    }
-  } else if (fc.dp3hHpa >= 3.5f) {
-    fc.arrow = '\x05';
-    fc.code4 = "SUN ";
-    fc.desc  = (pSea >= 1005.0f) ? "Clear / Sunny" : "Clearing / Wind";
-  } else if (fc.dp3hHpa >= 1.3f) {
-    fc.arrow = '\x05';
-    if (pSea >= 1016.0f + seasAdj) {
-      fc.code4 = "SUN ";
-      fc.desc  = "Settled Fine";
-    } else if (pSea >= 1002.0f + seasAdj) {
-      fc.code4 = "FAIR";
-      fc.desc  = "Improving/Fair";
-    } else {
-      fc.code4 = "FAIR";
-      fc.desc  = "Clearing/Shwrs";
-    }
-  } else {
-    fc.arrow = '\x07';
-    if (pSea >= 1022.0f + seasAdj) {
-      fc.code4 = "FINE";
-      fc.desc  = "Settled Fine";
-    } else if (pSea >= 1012.0f + seasAdj) {
-      fc.code4 = "FAIR";
-      fc.desc  = "Fair / Steady";
-    } else if (pSea >= 1000.0f + seasAdj) {
-      fc.code4 = "CHNG";
-      fc.desc  = "Changeable";
-    } else {
-      fc.code4 = "CLDY";
-      fc.desc  = "Unsettled / Wx";
-    }
-  }
-  return fc;
+  inTempC = isnan(rawInTempC)
+              ? NAN
+              : rawInTempC + (float)cfg.inTempOffHalfC * 0.5f;
+  inHumPct = isnan(rawInHumPct)
+              ? NAN
+              : constrain(rawInHumPct + (float)cfg.inHumOffsetPct, 0.0f, 100.0f);
 }
 
 static float calcDewPointC(float tempC, float humPct) {
@@ -1694,7 +1208,7 @@ static void updateOutdoorStats(float outT, float outH) {
 }
 
 static void checkWarnings(const OutdoorData& od, bool& outSensorWarn, bool& outBleTimeout, bool& outLimitWarn) {
-  outSensorWarn = !aht20.isPresent() || !aht20.isValid() || !bmp280.isPresent() || !bmp280.isValid() ||
+  outSensorWarn = !dht11.isPresent() || !dht11.isValid() ||
                   (od.hasPacket && od.sensorError);
   outBleTimeout = !od.hasPacket ? (millis() > BLE_TIMEOUT_MS) : ((millis() - od.lastRxMs) > BLE_TIMEOUT_MS);
 
@@ -1963,26 +1477,14 @@ static void updateIndicatorsAndAlarm(const OutdoorData& od) {
   bool blueOn = previewOn || (!nightNow && (now < blueLedPulseUntilMs));
   setStatusLed(PIN_LED_BLUE, LED_CH_BLUE, blueOn);
 
-  // Красный (GPIO25): ошибка датчиков / потеря BLE > 180 с / выход за пороги / шторм (если нет будильника)
-  ForecastInfo fc = computeForecast(now);
-  if (fc.stormWarn && !stormBeepPlayed) {
-    stormBeepPlayed = true;
-    if (!alarmActive && !nightNow && cfg.keyBeep && keyBeepUntilMs == 0) {
-      tone(PIN_BUZZER, 1480, 120);
-      buzzerToneActive = true;
-      keyBeepUntilMs = now + 140UL;
-    }
-  } else if (!fc.stormWarn) {
-    stormBeepPlayed = false;
-  }
-
+  // Красный (GPIO25): отказ DHT11 / потеря BLE / выход за заданные пределы.
   if (!alarmActive) {
     bool sWarn = false, bWarn = false, lWarn = false;
     checkWarnings(od, sWarn, bWarn, lWarn);
     uint8_t nightCap = nightNow ? 25 : 100;
     if (sWarn || bWarn) {
       setStatusLed(PIN_LED_RED, LED_CH_RED, true, nightCap);
-    } else if (lWarn || fc.stormWarn) {
+    } else if (lWarn) {
       setStatusLed(PIN_LED_RED, LED_CH_RED, ((now / 500UL) % 2) == 0, nightCap);
     } else {
       setStatusLed(PIN_LED_RED, LED_CH_RED, false);
@@ -2046,7 +1548,7 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
           saveSettings();
         }
       } else if (btn == BTN_DOWN) {
-        mainPage = (uint8_t)((mainPage + 1) % 4);
+        mainPage = (uint8_t)((mainPage + 1) % 2);
       }
       break;
 
@@ -2202,7 +1704,7 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
         saveSettings();
         screen = SCR_MENU;
       } else if (btn == BTN_MENU) {
-        if (editField < 2) {
+        if (editField < 1) {
           editField++;
         } else {
           saveSettings();
@@ -2216,8 +1718,6 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
         } else if (editField == 1) {
           cfg.inHumOffsetPct = (int8_t)constrain((int)cfg.inHumOffsetPct + dir, -25, 25);
           applyCalibration();
-        } else if (editField == 2) {
-          cfg.altitudeM = (int16_t)constrain((int)cfg.altitudeM + dir * 10, 0, 3000);
         }
       }
       break;
@@ -2226,7 +1726,7 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
       if (btn == BTN_BACK) {
         screen = SCR_MENU;
       } else if (btn == BTN_UP || btn == BTN_DOWN) {
-        statsPage = (uint8_t)((statsPage + 1) % 3);
+        statsPage = (uint8_t)((statsPage + 1) % 2);
       } else if (btn == BTN_MENU) {
         resetStatsData();
         saveStats();
@@ -2253,7 +1753,7 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
       } else if (btn == BTN_DOWN) {
         (void)od;
         if (!diagTestRunning) {
-          diagPage = (uint8_t)((diagPage + 1) % 3);
+          diagPage = (uint8_t)((diagPage + 1) % 2);
         }
       }
       break;
@@ -2279,12 +1779,10 @@ static void renderMainScreen(const OutdoorData& od) {
   uint32_t now = millis();
   bool sWarn = false, bWarn = false, lWarn = false;
   checkWarnings(od, sWarn, bWarn, lWarn);
-  ForecastInfo fc = computeForecast(now);
   VentInfo vi = computeVentInfo(od, bWarn);
   char outArrow = calcOutdoorTrendArrow(od, bWarn, now);
   bool nightNow = isNightTimeNow();
 
-  // Строка 0: Время, дата и значок будильника / отсрочки (Z) / ночного режима / тревоги
   char icon = alarmActive ? '!' : (alarmSnoozed ? 'Z' : (cfg.alarmEnabled ? '\x03' : (nightNow ? 'N' : ' ')));
   if (rtcValid) {
     snprintf(r0, sizeof(r0), "%02u:%02u:%02u %02u.%02u.%02u  %c",
@@ -2295,26 +1793,15 @@ static void renderMainScreen(const OutdoorData& od) {
   }
 
   if (mainPage == 0) {
-    // Строка 1: Внутренняя температура, влажность, давление (мм рт. ст.)
-    char tInBuf[8];
+    char tInBuf[8], hInBuf[5], tOutBuf[8], hOutBuf[5];
     fmtSignedTemp(tInBuf, sizeof(tInBuf), inTempC);
-    char hInBuf[5];
     if (isnan(inHumPct)) snprintf(hInBuf, sizeof(hInBuf), "--%%");
-    else                 snprintf(hInBuf, sizeof(hInBuf), "%2.0f%%", (double)inHumPct);
+    else snprintf(hInBuf, sizeof(hInBuf), "%2.0f%%", (double)inHumPct);
+    snprintf(r1, sizeof(r1), "IN:%s\x01" "C RH:%s", tInBuf, hInBuf);
 
-    char pBuf[7];
-    if (isnan(inPressMm)) snprintf(pBuf, sizeof(pBuf), " ---mm");
-    else                  snprintf(pBuf, sizeof(pBuf), "%4.0fmm", (double)inPressMm);
-
-    snprintf(r1, sizeof(r1), "IN:%s\x01" "C %s%s", tInBuf, hInBuf, pBuf);
-
-    // Строка 2: Наружная температура (со стрелкой тренда возле показания), влажность и статус BLE
-    char tOutBuf[8];
     fmtSignedTemp(tOutBuf, sizeof(tOutBuf), (od.hasPacket && !od.sensorError) ? od.tempC : NAN);
-    char hOutBuf[5];
     if (!od.hasPacket || od.sensorError) snprintf(hOutBuf, sizeof(hOutBuf), "--%%");
-    else                                 snprintf(hOutBuf, sizeof(hOutBuf), "%2.0f%%", (double)od.humPct);
-
+    else snprintf(hOutBuf, sizeof(hOutBuf), "%2.0f%%", (double)od.humPct);
     if (outArrow != ' ') {
       snprintf(r2, sizeof(r2), "OUT:%s\x01" "C%c %s\x02OK ", tOutBuf, outArrow, hOutBuf);
     } else {
@@ -2322,148 +1809,25 @@ static void renderMainScreen(const OutdoorData& od) {
       snprintf(r2, sizeof(r2), "OUT:%s\x01" "C %s\x02%s", tOutBuf, hOutBuf, bleTag);
     }
 
-    // Строка 3: Аварии / чередующееся предупреждение шторма и заморозков / давление + прогноз + BLE
-    bool showWeatherAlert = ((now / 3000UL) % 2) == 1 && (fc.stormWarn || vi.frostWarn);
     if (alarmActive) {
-      snprintf(r3, sizeof(r3), "ALARM! [BK]Of [UP]5m");
+      snprintf(r3, sizeof(r3), "ALARM! [BK]Off [UP]5m");
     } else if (sWarn) {
       snprintf(r3, sizeof(r3), "WARN: SENSOR FAULT! ");
     } else if (bWarn) {
       snprintf(r3, sizeof(r3), "WARN: NO BLE >180s! ");
     } else if (lWarn) {
       snprintf(r3, sizeof(r3), "ALERT: LIMIT EXCEED!");
-    } else if (showWeatherAlert) {
-      if (fc.stormWarn) {
-        snprintf(r3, sizeof(r3), "WARN: STORM ALERT!  ");
-      } else if (vi.iceRisk) {
-        snprintf(r3, sizeof(r3), "WARN: ICE/FROST RISK");
-      } else {
-        snprintf(r3, sizeof(r3), "WARN: FROST RISK!   ");
-      }
+    } else if (vi.frostWarn && ((now / 3000UL) % 2) == 1) {
+      snprintf(r3, sizeof(r3), "%s", vi.iceRisk ? "WARN: ICE/FROST RISK" : "WARN: FROST RISK!   ");
+    } else if (od.hasPacket) {
+      uint32_t ageS = (now - od.lastRxMs) / 1000UL;
+      if (ageS > 999UL) ageS = 999UL;
+      snprintf(r3, sizeof(r3), "DHT11 OK  BLE:%3lus", (unsigned long)ageS);
     } else {
-      char hpaStr[8];
-      if (isnan(inPressHpa)) snprintf(hpaStr, sizeof(hpaStr), "----");
-      else                   snprintf(hpaStr, sizeof(hpaStr), "%4.0f", (double)inPressHpa);
-
-      if (od.hasPacket) {
-        uint32_t ageS = (now - od.lastRxMs) / 1000UL;
-        if (ageS > 999UL) ageS = 999UL;
-        snprintf(r3, sizeof(r3), "P:%s%c%s BLE:%3lus",
-                 hpaStr, fc.arrow, fc.code4, (unsigned long)ageS);
-      } else {
-        snprintf(r3, sizeof(r3), "P:%s%c%s BLE:wait",
-                 hpaStr, fc.arrow, fc.code4);
-      }
-    }
-  } else if (mainPage == 1) {
-    // Страница 2 (кнопка DOWN): подробный барометрический прогноз (Замбретти + 3ч тренд + P0)
-    snprintf(r1, sizeof(r1), "Fcst:%-15s", fc.desc);
-    if (fc.hasTrend) {
-      float dpMm = fc.dp3hHpa * 0.750062f;
-      snprintf(r2, sizeof(r2), "%cdP:%+5.1fmm %+5.1fhPa",
-               fc.preliminary ? '~' : ' ', (double)dpMm, (double)fc.dp3hHpa);
-    } else if (fc.valid) {
-      uint16_t rem = (fc.elapsedMin < 15) ? (uint16_t)(15 - fc.elapsedMin) : 1;
-      snprintf(r2, sizeof(r2), "Wait %2um (%2um/15m)",
-               (unsigned)rem, (unsigned)fc.elapsedMin);
-    } else {
-      snprintf(r2, sizeof(r2), "Sensor BMP280 fault ");
-    }
-    if (isnan(inPressMm)) {
-      snprintf(r3, sizeof(r3), "Now: ---.-mm[DN]=Nxt");
-    } else if (cfg.altitudeM > 0 && !isnan(fc.pSeaHpa)) {
-      float pSeaMm = fc.pSeaHpa * 0.750062f;
-      snprintf(r3, sizeof(r3), "P0:%5.1fmm  [DN]=Nxt", (double)pSeaMm);
-    } else {
-      snprintf(r3, sizeof(r3), "Now:%5.1fmm [DN]=Nxt", (double)inPressMm);
-    }
-  } else if (mainPage == 2) {
-    // Страница 3 (кнопка DOWN): 2-строчный 16-уровневый график давления (до 12 часов)
-    float pts[CHART_LEN] = {0};
-    uint8_t nPts = 0;
-    char spanStr[6] = " -- ";
-
-    if (chartCount >= 3) {
-      uint8_t savedTake = (chartCount <= (CHART_LEN - 1)) ? chartCount : (uint8_t)(CHART_LEN - 1);
-      uint8_t startIdx = (chartCount < CHART_LEN)
-                         ? (uint8_t)(chartCount - savedTake)
-                         : (uint8_t)((chartHead + CHART_LEN - savedTake) % CHART_LEN);
-      for (uint8_t i = 0; i < savedTake; ++i) {
-        pts[nPts++] = chartHist[(uint8_t)((startIdx + i) % CHART_LEN)];
-      }
-      if (chartBinCnt > 0) {
-        pts[nPts++] = (float)(chartBinSumMm / (double)chartBinCnt);
-      } else if (!isnan(inPressMm)) {
-        pts[nPts++] = inPressMm;
-      }
-      uint32_t totalMin = (uint32_t)(savedTake) * 45UL + (now - chartLastStepMs) / 60000UL;
-      if (totalMin > 720UL) totalMin = 720UL;
-      snprintf(spanStr, sizeof(spanStr), " %2luh", (unsigned long)((totalMin + 30UL) / 60UL));
-    } else if (pressHistCount > 0) {
-      uint8_t savedTake = (pressHistCount <= (CHART_LEN - 1)) ? pressHistCount : (uint8_t)(CHART_LEN - 1);
-      uint8_t startIdx = (pressHistCount < PRESS_HIST_LEN)
-                         ? (uint8_t)(pressHistCount - savedTake)
-                         : (uint8_t)((pressHistHead + PRESS_HIST_LEN - savedTake) % PRESS_HIST_LEN);
-      for (uint8_t i = 0; i < savedTake; ++i) {
-        pts[nPts++] = pressHist[(uint8_t)((startIdx + i) % PRESS_HIST_LEN)] * 0.750062f;
-      }
-      if (!isnan(pressSmoothHpa)) {
-        pts[nPts++] = pressSmoothHpa * 0.750062f;
-      }
-      uint32_t totalMin = (uint32_t)(savedTake - 1) * 5UL + (now - pressLastStepMs) / 60000UL;
-      if (totalMin < 60UL) snprintf(spanStr, sizeof(spanStr), " %2lum", (unsigned long)totalMin);
-      else                 snprintf(spanStr, sizeof(spanStr), " %2luh", (unsigned long)((totalMin + 30UL) / 60UL));
-    }
-
-    if (isnan(inPressMm)) {
-      snprintf(r0, sizeof(r0), "P-CHART ---  ---.-mm");
-    } else {
-      snprintf(r0, sizeof(r0), "P-CHART%4s %5.1fmm", spanStr, (double)inPressMm);
-    }
-
-    char barTop[17], barBot[17];
-    memset(barTop, ' ', 16);
-    memset(barBot, ' ', 16);
-    barTop[16] = '\0';
-    barBot[16] = '\0';
-
-    if (nPts == 0) {
-      snprintf(r1, sizeof(r1), "---|   No BMP280    ");
-      snprintf(r2, sizeof(r2), "---|                ");
-      snprintf(r3, sizeof(r3), "dP: ---.-mm [DN]=Nxt");
-    } else {
-      float minV = pts[0], maxV = pts[0];
-      for (uint8_t i = 1; i < nPts; ++i) {
-        if (pts[i] < minV) minV = pts[i];
-        if (pts[i] > maxV) maxV = pts[i];
-      }
-      if ((maxV - minV) < 2.5f) {
-        float mid = 0.5f * (minV + maxV);
-        minV = mid - 1.25f;
-        maxV = mid + 1.25f;
-      }
-      float spanV = maxV - minV;
-      uint8_t offset = (uint8_t)(CHART_LEN - nPts);
-      for (uint8_t i = 0; i < nPts; ++i) {
-        int lvl = (int)lroundf(((pts[i] - minV) / spanV) * 15.0f);
-        if (lvl < 0) lvl = 0;
-        if (lvl > 15) lvl = 15;
-        uint8_t col = (uint8_t)(offset + i);
-        if (lvl < 8) {
-          barTop[col] = ' ';
-          barBot[col] = (lvl == 7) ? '\xFF' : (char)(lvl + 1);
-        } else {
-          barTop[col] = (lvl == 15) ? '\xFF' : (char)(lvl - 7);
-          barBot[col] = '\xFF';
-        }
-      }
-      snprintf(r1, sizeof(r1), "%3.0f|%s", (double)maxV, barTop);
-      snprintf(r2, sizeof(r2), "%3.0f|%s", (double)minV, barBot);
-      float dpWin = (nPts >= 2) ? (pts[nPts - 1] - pts[0]) : 0.0f;
-      snprintf(r3, sizeof(r3), "dP:%+5.1fmm  [DN]=Nxt", (double)dpWin);
+      snprintf(r3, sizeof(r3), "DHT11 OK  BLE: wait ");
     }
   } else {
-    // Страница 4 (кнопка DOWN): точка росы, конденсат, совет по проветриванию, заморозки и BLE
+    // Страница проветривания: точка росы, конденсат, наружные условия и BLE.
     if (vi.hasInDew) {
       if (vi.condenseRisk) {
         snprintf(r1, sizeof(r1), "Td:%+5.1f\x01" "C CONDENSE!", (double)vi.dewInC);
@@ -2485,11 +1849,8 @@ static void renderMainScreen(const OutdoorData& od) {
       snprintf(r2, sizeof(r2), "Vent: wait BLE data ");
     }
 
-    if (od.hasPacket) {
-      snprintf(r3, sizeof(r3), "BLE:%4ddBm [DN]=End", od.rssi);
-    } else {
-      snprintf(r3, sizeof(r3), "BLE:no sig [DN]=End ");
-    }
+    if (od.hasPacket) snprintf(r3, sizeof(r3), "BLE:%4ddBm [DN]=Home", od.rssi);
+    else snprintf(r3, sizeof(r3), "BLE:no sig [DN]=Home");
   }
 
   lcd.printLine(0, r0);
@@ -2600,20 +1961,13 @@ static void renderEditNightScreen() {
 }
 
 static void renderCalibrationScreen() {
-  static const char* fNames[3] = {"T.Off", "H.Off", "Alt  "};
+  static const char* fNames[2] = {"T.Off", "H.Off"};
   char r1[21], r2[21], r3[21];
   float tOff = (float)cfg.inTempOffHalfC * 0.5f;
   snprintf(r1, sizeof(r1), "%cT:%+4.1f\x01" "C %cH:%+3d%%",
            (editField == 0) ? '\x04' : ' ', (double)tOff,
            (editField == 1) ? '\x04' : ' ', (int)cfg.inHumOffsetPct);
-  float pSeaHpa = calcSeaLevelPressureHpa(inPressHpa, cfg.altitudeM);
-  if (isnan(pSeaHpa)) {
-    snprintf(r2, sizeof(r2), "%cAlt:%4dm P0: ---mm",
-             (editField == 2) ? '\x04' : ' ', (int)cfg.altitudeM);
-  } else {
-    snprintf(r2, sizeof(r2), "%cAlt:%4dm P0:%4.0fmm",
-             (editField == 2) ? '\x04' : ' ', (int)cfg.altitudeM, (double)(pSeaHpa * 0.750062f));
-  }
+  snprintf(r2, sizeof(r2), "Sensor: DHT11 GPIO4");
   snprintf(r3, sizeof(r3), "Edit:%-5s [OK=Next]", fNames[editField]);
   lcd.printLine(0, "=== CALIBRATION ====");
   lcd.printLine(1, r1);
@@ -2632,7 +1986,7 @@ static void renderStatsScreen() {
       snprintf(r1, sizeof(r1), "T: no data");
       snprintf(r2, sizeof(r2), "H: no data");
     }
-  } else if (statsPage == 1) {
+  } else {
     lcd.printLine(0, "== STATS: OUTDOOR ==");
     if (stats.hasOut) {
       snprintf(r1, sizeof(r1), "T:%+5.1f..%+5.1f\x01" "C", (double)stats.minOutT, (double)stats.maxOutT);
@@ -2640,15 +1994,6 @@ static void renderStatsScreen() {
     } else {
       snprintf(r1, sizeof(r1), "T: no data");
       snprintf(r2, sizeof(r2), "H: no data");
-    }
-  } else {
-    lcd.printLine(0, "== STATS: PRESS ====");
-    if (stats.hasPress) {
-      snprintf(r1, sizeof(r1), "Min: %5.1f mmHg", (double)stats.minPressMmHg);
-      snprintf(r2, sizeof(r2), "Max: %5.1f mmHg", (double)stats.maxPressMmHg);
-    } else {
-      snprintf(r1, sizeof(r1), "P: no data");
-      r2[0] = '\0';
     }
   }
   lcd.printLine(1, r1);
@@ -2660,13 +2005,11 @@ static void renderDiagnosticsScreen(const OutdoorData& od) {
   if (diagTestRunning) return;
   char r1[21], r2[21], r3[21];
   if (diagPage == 0) {
-    snprintf(r1, sizeof(r1), "AHT:%s BMP:0x%02X",
-             aht20.isPresent() ? (aht20.isValid() ? "OK " : "ERR") : "NO ",
-             bmp280.isPresent() ? bmp280.address() : 0);
-    snprintf(r2, sizeof(r2), "LCD:0x%02X  RTC:%s",
-             lcd.address(), rtcValid ? "OK " : "ERR");
+    snprintf(r1, sizeof(r1), "DHT11:%s GPIO4", dht11.isValid() ? "OK" : "ERR");
+    snprintf(r2, sizeof(r2), "LCD:0x%02X RTC:%s",
+             lcd.address(), rtcValid ? "OK" : "ERR");
     snprintf(r3, sizeof(r3), "[UP]Test   [DN]Page");
-  } else if (diagPage == 1) {
+  } else {
     uint32_t anyCnt = 0;
     uint32_t lostCnt = 0;
     portENTER_CRITICAL(&bleMux);
@@ -2674,8 +2017,8 @@ static void renderDiagnosticsScreen(const OutdoorData& od) {
     lostCnt = bleLostCount;
     portEXIT_CRITICAL(&bleMux);
     if (od.hasPacket) {
-      uint32_t tot = bleRxCount + lostCnt;
-      uint16_t prrPct = (tot > 0) ? (uint16_t)((bleRxCount * 100UL) / tot) : 100U;
+      uint32_t total = bleRxCount + lostCnt;
+      uint16_t prrPct = (total > 0) ? (uint16_t)((bleRxCount * 100UL) / total) : 100U;
       if (prrPct > 100U) prrPct = 100U;
       int rssiClip = constrain(od.rssi, -99, 0);
       snprintf(r1, sizeof(r1), "BLE:#%3u %3ddB %3u%%", (unsigned)od.seq, rssiClip, (unsigned)prrPct);
@@ -2688,22 +2031,6 @@ static void renderDiagnosticsScreen(const OutdoorData& od) {
       snprintf(r1, sizeof(r1), "BLE:wait Any:%lu", (unsigned long)anyCnt);
       snprintf(r2, sizeof(r2), "Gap:%lu st:%d/%d",
                (unsigned long)gapCnt, bleGapParamStatus, bleGapStartStatus);
-    }
-    snprintf(r3, sizeof(r3), "[DN]Page [BK]Back");
-  } else {
-    if (bmp280.isPresent()) {
-      char tStr[8], pStr[6];
-      if (isnan(bmp280.lastTempC())) snprintf(tStr, sizeof(tStr), " --.-");
-      else snprintf(tStr, sizeof(tStr), "%+5.1f", (double)bmp280.lastTempC());
-      if (isnan(inPressHpa)) snprintf(pStr, sizeof(pStr), "----");
-      else snprintf(pStr, sizeof(pStr), "%4.0f", (double)inPressHpa);
-      snprintf(r1, sizeof(r1), "B:%02X/%02X %sC %s",
-               bmp280.address(), bmp280.chipId(), tStr, pStr);
-      snprintf(r2, sizeof(r2), "P:%6ld P1:%5u",
-               (long)bmp280.lastAdcP(), (unsigned)bmp280.digP1());
-    } else {
-      snprintf(r1, sizeof(r1), "BMP280: NOT FOUND   ");
-      snprintf(r2, sizeof(r2), "Check 3V3 / SDA/SCL ");
     }
     snprintf(r3, sizeof(r3), "[DN]Page [BK]Back");
   }
@@ -2777,14 +2104,12 @@ static void i2cRecoverAndScan() {
 }
 
 static void printDiagReport(uint32_t now, const OutdoorData& od) {
-  (void)od;
-  Serial.printf("[DIAG] rst=%d I2C=%u,%u->%u,%u[%s] LCD=0x%02X(bl=%d) AHT=%d(ok=%d) BMP=0x%02X(ok=%d) RTC=%d(%02X,%02X) stuckBtn=%d%d%d%d\n",
+  Serial.printf("[DIAG] rst=%d I2C=%u,%u->%u,%u[%s] LCD=0x%02X(bl=%d) DHT11=%d(ok=%d) RTC=%d(%02X,%02X) stuckBtn=%d%d%d%d\n",
                 bootResetReason,
                 (unsigned)i2cSdaBoot, (unsigned)i2cSclBoot,
                 (unsigned)i2cSdaPost, (unsigned)i2cSclPost, i2cScanList,
                 lcd.isPresent() ? lcd.address() : 0, (int)lcd.getBacklight(),
-                (int)aht20.isPresent(), (int)aht20.isValid(),
-                bmp280.isPresent() ? bmp280.address() : 0, (int)bmp280.isValid(),
+                (int)dht11.isPresent(), (int)dht11.isValid(),
                 (int)rtcValid, (unsigned)rtc.lastRaw0(), (unsigned)rtc.lastRaw1(),
                 (int)btnStuckAtBoot[0], (int)btnStuckAtBoot[1],
                 (int)btnStuckAtBoot[2], (int)btnStuckAtBoot[3]);
@@ -2798,23 +2123,18 @@ static void printDiagReport(uint32_t now, const OutdoorData& od) {
   portEXIT_CRITICAL(&bleMux);
   bool sWarn = false, bWarn = false, lWarn = false;
   checkWarnings(od, sWarn, bWarn, lWarn);
-  ForecastInfo fc = computeForecast(now);
   VentInfo vi = computeVentInfo(od, bWarn);
-  Serial.printf("[STAT] up=%lus scr=%u BTN=%d%d%d%d T=%.1f H=%.0f P=%.0fmm FCST=%s(%+.2fhPa,%um) Td=%.1f V=%s N=%d Chm=%d Auto=%d LED=%u%% BLE_rx=%lu(lost=%lu,any=%lu,gap=%lu,st=%d/%d) buzz=%d\n",
+  Serial.printf("[STAT] up=%lus scr=%u BTN=%d%d%d%d warn=%d%d%d T=%.1fC H=%.0f%% Td=%.1fC V=%s night=%d Chm=%d Auto=%d LED=%u%% BLE_rx=%lu(lost=%lu,any=%lu,gap=%lu,st=%d/%d) buzz=%d\n",
                 (unsigned long)(now / 1000UL), (unsigned)screen,
                 digitalRead(PIN_BTN_MENU), digitalRead(PIN_BTN_UP),
                 digitalRead(PIN_BTN_DOWN), digitalRead(PIN_BTN_BACK),
-                (double)inTempC, (double)inHumPct, (double)inPressMm,
-                fc.code4, (double)fc.dp3hHpa, (unsigned)fc.elapsedMin,
-                (double)vi.dewInC, vi.advice8, (int)isNightTimeNow(),
-                (int)cfg.hourChime, (int)cfg.autoPage, (unsigned)cfg.ledBrightPct,
+                (int)sWarn, (int)bWarn, (int)lWarn,
+                (double)inTempC, (double)inHumPct, (double)vi.dewInC, vi.advice8,
+                (int)isNightTimeNow(), (int)cfg.hourChime, (int)cfg.autoPage,
+                (unsigned)cfg.ledBrightPct,
                 (unsigned long)bleRxCount, (unsigned long)lostCnt, (unsigned long)anyCnt, (unsigned long)gapCnt,
                 bleGapParamStatus, bleGapStartStatus,
                 (int)(buzzerToneActive || alarmActive || diagTestRunning));
-  Serial.printf("[BMP] ok=%d adcP=%ld adcT=%ld Tb=%.2fC P=%.2fhPa(%.1fmm) ctrl=0x%02X cfg=0x%02X\n",
-                (int)bmp280.isValid(), (long)bmp280.lastAdcP(), (long)bmp280.lastAdcT(),
-                (double)bmp280.lastTempC(), (double)inPressHpa, (double)inPressMm,
-                (unsigned)bmp280.ctrlMeas(), (unsigned)bmp280.configReg());
 }
 
 // ============================================================================
@@ -2871,33 +2191,31 @@ void setup() {
     Serial.println(F("[LCD] Not found at 0x27 or 0x3F!"));
   }
 
-  bool okAht = aht20.begin();
-  bool okBmp = bmp280.begin();
+  dht11.begin(PIN_DHT11);
   rtc.begin(PIN_RTC_RST, PIN_RTC_DAT, PIN_RTC_CLK);
   rtcValid = rtc.readTime(nowDt);
-
-  Serial.printf("[AHT20] %s\n", okAht ? "OK (0x38)" : "NOT FOUND");
-  Serial.printf("[BMP280] %s (0x%02X, id=0x%02X)\n", okBmp ? "OK" : "NOT FOUND/ERR", bmp280.address(), bmp280.chipId());
-  if (okBmp) {
-    Serial.printf("[BMP-CAL] ctrl=0x%02X cfg=0x%02X T=[%u,%d,%d] P=[%u,%d,%d,%d,%d,%d,%d,%d,%d]\n",
-                  (unsigned)bmp280.ctrlMeas(), (unsigned)bmp280.configReg(),
-                  (unsigned)bmp280.digT1(), (int)bmp280.digT2(), (int)bmp280.digT3(),
-                  (unsigned)bmp280.digP1(), (int)bmp280.digP2(), (int)bmp280.digP3(),
-                  (int)bmp280.digP4(), (int)bmp280.digP5(), (int)bmp280.digP6(),
-                  (int)bmp280.digP7(), (int)bmp280.digP8(), (int)bmp280.digP9());
-  }
   Serial.printf("[DS1302] %s\n", rtcValid ? "OK" : "CLOCK HALTED/ERROR");
 
-  // Первый опрос датчиков до запуска BLE
-  aht20.trigger();
-  delay(90);
-  aht20.poll(rawInTempC, rawInHumPct);
-  float bmpT = NAN;
-  bmp280.read(bmpT, inPressHpa, inPressMm);
-  if (isnan(rawInTempC) && !isnan(bmpT)) rawInTempC = bmpT;
+  // DHT11 требует времени после подачи питания; далее опрос идёт раз в 2 секунды.
+  delay(1000);
+  float dhtTempC = NAN, dhtHumPct = NAN;
+  bool dhtOk = dht11.read(dhtTempC, dhtHumPct);
+  if (dhtOk) {
+    rawInTempC = dhtTempC;
+    rawInHumPct = dhtHumPct;
+  } else {
+    rawInTempC = NAN;
+    rawInHumPct = NAN;
+  }
   applyCalibration();
-  recordPressureSample(inPressHpa, millis());
   updateIndoorStats();
+  lastSensorStartMs = millis();
+  if (dhtOk) {
+    Serial.printf("[DHT11] OK GPIO%u T=%.1fC RH=%.1f%%\n",
+                  (unsigned)PIN_DHT11, (double)rawInTempC, (double)rawInHumPct);
+  } else {
+    Serial.printf("[DHT11] NO DATA on GPIO%u\n", (unsigned)PIN_DHT11);
+  }
 
   lcd.printLine(2, " Init BLE radio...  ");
   Serial.println(F("[BLE] Initializing..."));
@@ -2938,6 +2256,17 @@ void setup() {
 
 void loop() {
   uint32_t now = millis();
+
+  bool lcdReconnected = lcd.service(now);
+  if (lcdReconnected) {
+    bool nightNow = isNightTimeNow();
+    bool wakeNow = alarmActive ||
+                   (nightWakeUntilMs != 0 && (int32_t)(now - nightWakeUntilMs) < 0);
+    lcd.setBacklight(nightNow ? wakeNow : cfg.backlightOn);
+    if (lcd.isPresent()) {
+      Serial.printf("[LCD] I2C reconnected at 0x%02X\n", lcd.address());
+    }
+  }
 
   // 1. Неблокирующий перезапуск окна BLE-сканирования (+ сторожевой таймер)
   if (pBLEScan != nullptr) {
@@ -3001,59 +2330,19 @@ void loop() {
                   (unsigned long)bleLostCount);
   }
 
-  // 3. Неблокирующий опрос AHT20, BMP280 и DS1302 (+ автовосстановление при сбоях I2C)
-  if (aht20.isMeasuring()) {
-    float t = NAN, h = NAN;
-    if (aht20.poll(t, h)) {
-      ahtFailStreak = 0;
-      rawInTempC  = t;
-      rawInHumPct = h;
-      float bmpT = NAN;
-      bool okB = bmp280.read(bmpT, inPressHpa, inPressMm);
-      bmpFailStreak = okB ? 0 : (uint8_t)(bmpFailStreak < 250 ? bmpFailStreak + 1 : 250);
-      if (isnan(rawInTempC) && !isnan(bmpT)) rawInTempC = bmpT;
-      applyCalibration();
-      recordPressureSample(inPressHpa, now);
-      updateIndoorStats();
-    } else if (!aht20.isMeasuring()) {
-      if (ahtFailStreak < 250) ahtFailStreak++;
-      float bmpT = NAN;
-      bool okB = bmp280.read(bmpT, inPressHpa, inPressMm);
-      bmpFailStreak = okB ? 0 : (uint8_t)(bmpFailStreak < 250 ? bmpFailStreak + 1 : 250);
-      if (okB) {
-        if (!isnan(bmpT) && isnan(rawInTempC)) rawInTempC = bmpT;
-        applyCalibration();
-        recordPressureSample(inPressHpa, now);
-        updateIndoorStats();
-      }
-    }
-  } else if ((now - lastSensorStartMs) >= SENSOR_PERIOD_MS) {
+  // 3. DHT11: краткий синхронный опрос раз в 2 секунды (сенсор требует интервал >= 1 с).
+  if ((now - lastSensorStartMs) >= SENSOR_PERIOD_MS) {
     lastSensorStartMs = now;
-    if (!aht20.trigger()) {
-      if (ahtFailStreak < 250) ahtFailStreak++;
-      float bmpT = NAN;
-      bool okB = bmp280.read(bmpT, inPressHpa, inPressMm);
-      bmpFailStreak = okB ? 0 : (uint8_t)(bmpFailStreak < 250 ? bmpFailStreak + 1 : 250);
-      if (!isnan(bmpT)) rawInTempC = bmpT;
-      applyCalibration();
-      recordPressureSample(inPressHpa, now);
-      updateIndoorStats();
+    float t = NAN, h = NAN;
+    if (dht11.read(t, h)) {
+      rawInTempC = t;
+      rawInHumPct = h;
+    } else {
+      rawInTempC = NAN;
+      rawInHumPct = NAN;
     }
-  }
-
-  if ((ahtFailStreak >= 5 || bmpFailStreak >= 5) &&
-      (now - lastI2cRecoverMs) >= I2C_RECOVER_COOLDOWN_MS) {
-    lastI2cRecoverMs = now;
-    i2cRecoverAndScan();
-    bool recAht = (ahtFailStreak >= 5) ? aht20.begin() : aht20.isPresent();
-    bool recBmp = (bmpFailStreak >= 5) ? bmp280.begin() : bmp280.isPresent();
-    if (!lcd.isPresent()) {
-      if (lcd.begin()) lcd.setBacklight(!isNightTimeNow() && cfg.backlightOn);
-    }
-    ahtFailStreak = 0;
-    bmpFailStreak = 0;
-    Serial.printf("[I2C] Recovery scan=[%s] AHT=%d BMP=%d\n",
-                  i2cScanList, (int)recAht, (int)recBmp);
+    applyCalibration();
+    updateIndoorStats();
   }
 
   static uint32_t lastRtcReadMs = 0;
@@ -3077,7 +2366,7 @@ void loop() {
       (now - lastUserActionMs) >= AUTO_PAGE_PAUSE_MS &&
       (now - lastAutoPageMs) >= AUTO_PAGE_INTERVAL_MS) {
     lastAutoPageMs = now;
-    mainPage = (uint8_t)((mainPage + 1) % 4);
+    mainPage = (uint8_t)((mainPage + 1) % 2);
   }
 
   // 6. Периодический отчёт диагностики в Serial (через 1.5 с после старта, далее раз в 5 с)
@@ -3090,11 +2379,8 @@ void loop() {
 
   // 7. Обновление дисплея (не чаще раз в 150 мс либо сразу после нажатия кнопки)
   static uint32_t lastUiMs = 0;
-  if (btn != BTN_NONE || (now - lastUiMs) >= 150UL) {
+  if (lcdReconnected || btn != BTN_NONE || (now - lastUiMs) >= 150UL) {
     lastUiMs = now;
-    if (!diagTestRunning) {
-      lcd.setSparkCharset(screen == SCR_MAIN && mainPage == 2);
-    }
     switch (screen) {
       case SCR_MAIN:        renderMainScreen(od); break;
       case SCR_MENU:        renderMenuScreen(); break;

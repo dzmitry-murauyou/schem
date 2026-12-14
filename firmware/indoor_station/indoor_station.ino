@@ -6,14 +6,15 @@
  *  Среда:      Arduino IDE (поддержка ESP32 Arduino Core 2.x и 3.x)
  *  Внешние библиотеки НЕ требуются (все драйверы I2C/DS1302/LCD встроенные).
  *
- *  Подключение выводов соответствует текущей прошивке; перед сборкой сверить с PCB/netlist:
- *    - LCD 2004 с PCF8574 по I2C (SDA = GPIO21, SCL = GPIO22, 0x27 / 0x3F)
- *    - DHT11 — температура и влажность внутри, DATA = GPIO4 (D4)
- *      (VCC 3.3 В, GND; SDA/SCL для DHT11 не используются)
- *      На текущей плате J_SENSOR.1=3.3V, .2=GND, .3=SCL, .4=SDA:
- *      питание можно взять с .1/.2, DATA отдельным проводом вести на контакт D4
- *      (GPIO4) самого ESP32; .3/.4 не подключать к DHT11. Для голого датчика
- *      без встроенной подтяжки нужен резистор 4.7–10 кОм DATA -> 3.3V.
+ *  Комнатные датчики и LCD используют I2C (SDA=GPIO21, SCL=GPIO22, 100 кГц):
+ *    - AHT20 (0x38): температура и влажность; BMP280 (0x76/0x77): давление.
+ *    - LCD 2004 / PCF8574: поиск 0x27/0x3F; давление на LCD не выводится.
+ *    - J_SENSOR по netlist: 1=3.3V, 2=GND, 3=SCL, 4=SDA.
+ *      Питание сенсорного модуля — 3.3 В, общий GND; SDA/SCL должны быть
+ *      подтянуты к 3.3 В. Перед подключением проверить уровни подтяжек LCD:
+ *      ESP32 не допускает 5 В на GPIO; при подтяжке к 5 В нужен преобразователь.
+ *    - При старте выполняются проверка уровней SDA/SCL, I2C scan и попытка
+ *      восстановления шины 9 тактами SCL; результат виден в Serial Monitor.
  *    - Часы DS1302 (3-проводной интерфейс):
  *        * RST (CE) = GPIO16
  *        * DAT (IO) = GPIO17
@@ -60,7 +61,6 @@
 // ============================================================================
 static const uint8_t PIN_I2C_SDA   = 21;
 static const uint8_t PIN_I2C_SCL   = 22;
-static const uint8_t PIN_DHT11     = 4;   // DHT11 DATA (GPIO4 / D4)
 
 static const uint8_t PIN_RTC_RST   = 16;
 static const uint8_t PIN_RTC_DAT   = 17;
@@ -86,7 +86,8 @@ static const uint8_t PIN_BTN_BACK  = 23;  // SB4 (перенесено с GPIO32
 
 // Тайминги и параметры
 static const uint32_t BLE_TIMEOUT_MS         = 180000UL;  // 180 с (согласно табл. 3.2 записки)
-static const uint32_t SENSOR_PERIOD_MS       = 2000UL;    // DHT11 опрашивается раз в 2 с (не чаще 1 раза/с)
+static const uint32_t SENSOR_PERIOD_MS       = 2000UL;    // период опроса комнатных I2C-сенсоров
+static const uint32_t I2C_RECOVER_COOLDOWN_MS = 15000UL;  // пауза между попытками восстановления общей I2C-шины
 static const uint32_t BLE_SCAN_TIME_S        = 10;        // окно неблокирующего BLE-скана (10 с с автоперезапуском)
 static const uint32_t STATS_SAVE_INTERVAL_MS = 600000UL;  // запись min/max статистики в NVS не чаще раз в 10 мин
 static const uint32_t NIGHT_WAKE_MS          = 20000UL;   // пробуждение экрана в ночном режиме по кнопке (20 с)
@@ -428,96 +429,406 @@ private:
 };
 
 // ============================================================================
-//  4. ДРАЙВЕР DHT11 (ОДНОПРОВОДНЫЙ DATA, GPIO4)
+//  4. ДРАЙВЕР ДАТЧИКА AHT20 (I2C 0x38, НЕБЛОКИРУЮЩИЙ ОПРОС)
 // ============================================================================
-class Dht11Sensor {
+class Aht20Sensor {
 public:
-  bool begin(uint8_t pin) {
-    _pin = pin;
-    pinMode(_pin, INPUT_PULLUP);
+  static const uint8_t I2C_ADDR = 0x38;
+
+  bool begin() {
     _present = false;
+    _measuring = false;
     _valid = false;
-    return true;
-  }
-
-  // DHT11: стартовый импульс хоста, ответ датчика, 40 бит и checksum.
-  // Вызывать не чаще одного раза в секунду; основной цикл опрашивает раз в 2 с.
-  bool read(float& outTempC, float& outHumPct) {
-    if (_pin == 0xFF) return false;
-
-    pinMode(_pin, OUTPUT);
-    digitalWrite(_pin, LOW);
-    delay(20);
-    // INPUT_PULLUP отпускает DATA и удерживает линию в HIGH до ответа датчика.
-    pinMode(_pin, INPUT_PULLUP);
-
-    // Импульсы DHT11 идут без пауз. Последовательные pulseIn() здесь пропускают
-    // текущий импульс на ESP32, поэтому измеряем каждый ожидаемый уровень напрямую.
-    uint32_t responseLowUs = measurePulse(LOW, 150UL);
-    uint32_t responseHighUs = measurePulse(HIGH, 150UL);
-    if (responseLowUs < 40UL || responseHighUs < 40UL) {
-      _present = false;
-      _valid = false;
-      return false;
-    }
+    delay(40);
+    Wire.beginTransmission(I2C_ADDR);
+    if (Wire.endTransmission() != 0) return false;
     _present = true;
 
-    uint8_t bytes[5] = {0, 0, 0, 0, 0};
-    for (uint8_t i = 0; i < 40; ++i) {
-      uint32_t lowUs = measurePulse(LOW, 120UL);
-      uint32_t highUs = measurePulse(HIGH, 120UL);
-      if (lowUs < 20UL || highUs < 10UL) {
-        _valid = false;
+    uint8_t st = readStatus();
+    if ((st & 0x08) == 0) {
+      Wire.beginTransmission(I2C_ADDR);
+      Wire.write(0xBE);
+      Wire.write(0x08);
+      Wire.write(0x00);
+      if (Wire.endTransmission() != 0) {
+        _present = false;
         return false;
       }
-      bytes[i / 8] <<= 1;
-      if (highUs > 45UL) bytes[i / 8] |= 1;
+      delay(10);
+      st = readStatus();
     }
-
-    uint8_t checksum = (uint8_t)(bytes[0] + bytes[1] + bytes[2] + bytes[3]);
-    if (checksum != bytes[4]) {
-      _valid = false;
+    if ((st & 0x08) == 0) {
+      _present = false;
       return false;
     }
-
-    float humidity = (float)bytes[0] + (float)bytes[1] * 0.1f;
-    float temperature = (float)bytes[2] + (float)(bytes[3] & 0x7F) * 0.1f;
-    if (bytes[3] & 0x80) temperature = -temperature;
-    if (humidity > 100.0f || temperature < -10.0f || temperature > 60.0f) {
-      _valid = false;
-      return false;
-    }
-
-    _tempC = temperature;
-    _humPct = humidity;
-    _valid = true;
-    outTempC = _tempC;
-    outHumPct = _humPct;
     return true;
   }
 
   bool isPresent() const { return _present; }
+
+  bool trigger() {
+    if (!_present) return false;
+    Wire.beginTransmission(I2C_ADDR);
+    Wire.write(0xAC);
+    Wire.write(0x33);
+    Wire.write(0x00);
+    if (Wire.endTransmission() != 0) {
+      _valid = false;
+      return false;
+    }
+    _measuring = true;
+    _triggerMs = millis();
+    return true;
+  }
+
+  // Возвращает true, когда новое измерение завершено (через >= 85 мс после trigger)
+  bool poll(float& outTemp, float& outHum) {
+    if (!_measuring) return false;
+    if (millis() - _triggerMs < 85UL) return false;
+
+    uint8_t d[7] = {0};
+    uint8_t n = Wire.requestFrom((uint8_t)I2C_ADDR, (uint8_t)7);
+    if (n < 7) {
+      if (millis() - _triggerMs > 150UL) {
+        _measuring = false;
+        _valid = false;
+      }
+      return false;
+    }
+    for (uint8_t i = 0; i < 7; ++i) d[i] = Wire.read();
+
+    if (d[0] & 0x80) {  // датчик ещё занят
+      if (millis() - _triggerMs > 150UL) {
+        _measuring = false;
+        _valid = false;
+      }
+      return false;
+    }
+    _measuring = false;
+
+    if (calcCrc8(d, 6) != d[6]) {
+      _valid = false;
+      return false;
+    }
+
+    uint32_t rawH = ((uint32_t)d[1] << 12) | ((uint32_t)d[2] << 4) | ((uint32_t)(d[3] >> 4));
+    uint32_t rawT = (((uint32_t)(d[3] & 0x0F)) << 16) | ((uint32_t)d[4] << 8) | (uint32_t)d[5];
+
+    float hum  = (float)rawH * 100.0f / 1048576.0f;
+    float temp = (float)rawT * 200.0f / 1048576.0f - 50.0f;
+
+    if (hum < 0.0f) hum = 0.0f;
+    if (hum > 100.0f) hum = 100.0f;
+    if (temp < -40.0f || temp > 85.0f) {
+      _valid = false;
+      return false;
+    }
+
+    _temp = temp;
+    _hum  = hum;
+    _valid = true;
+    outTemp = _temp;
+    outHum  = _hum;
+    return true;
+  }
+
+  bool isMeasuring() const { return _measuring; }
   bool isValid() const { return _valid; }
 
 private:
-  uint8_t _pin = 0xFF;
+  bool _present = false;
+  bool _measuring = false;
+  bool _valid = false;
+  uint32_t _triggerMs = 0;
+  float _temp = NAN;
+  float _hum  = NAN;
+
+  uint8_t readStatus() {
+    Wire.beginTransmission(I2C_ADDR);
+    Wire.write(0x71);
+    if (Wire.endTransmission() != 0) return 0;
+    if (Wire.requestFrom((uint8_t)I2C_ADDR, (uint8_t)1) < 1) return 0;
+    return Wire.read();
+  }
+};
+
+// ============================================================================
+//  5. ДРАЙВЕР БАРОМЕТРА BMP280 (I2C 0x76 ИЛИ 0x77)
+// ============================================================================
+class Bmp280Sensor {
+public:
+  bool begin() {
+    const uint8_t addrs[2] = {0x76, 0x77};
+    _addr = 0;
+    _chipId = 0;
+    _valid = false;
+    for (uint8_t a : addrs) {
+      uint8_t id = read8(a, 0xD0);
+      if (id == 0x58 || id == 0x60) {  // 0x58 = BMP280, 0x60 = BME280
+        _addr = a;
+        _chipId = id;
+        break;
+      }
+    }
+    if (_addr == 0) {
+      _present = false;
+      return false;
+    }
+    _present = true;
+
+    // Мягкий сброс и ожидание завершения копирования калибровки из NVM (status.im_update == 0)
+    if (!write8(0xE0, 0xB6)) {
+      return false;
+    }
+    delay(5);
+    uint32_t rstWaitMs = millis();
+    while ((read8(_addr, 0xF3) & 0x01) != 0 && (millis() - rstWaitMs) < 50UL) {
+      delay(2);
+    }
+    delay(5);
+
+    // Пословное чтение калибровки (0x88..0x9F) как в Adafruit_BMP280 + двойная сверка:
+    // на ряде модулей 24-байтный burst read искажает часть коэффициентов, что сбивает давление.
+    uint16_t w1[12] = {0};
+    uint16_t w2[12] = {0};
+    bool calOk = false;
+    for (uint8_t attempt = 0; attempt < 5; ++attempt) {
+      if (!readCalWords(w1)) {
+        delay(5);
+        continue;
+      }
+      delay(2);
+      if (!readCalWords(w2)) {
+        delay(5);
+        continue;
+      }
+      bool same = true;
+      for (uint8_t i = 0; i < 12; ++i) {
+        if (w1[i] != w2[i]) {
+          same = false;
+          break;
+        }
+      }
+      if (!same) {
+        delay(5);
+        continue;
+      }
+      bool sane = (w1[0] != 0 && w1[0] != 0xFFFFU &&
+                   w1[3] != 0 && w1[3] != 0xFFFFU &&
+                   (w1[1] != 0 || w1[2] != 0) &&
+                   (w1[4] != 0 || w1[5] != 0));
+      if (sane) {
+        calOk = true;
+        break;
+      }
+      delay(5);
+    }
+    if (!calOk) {
+      return false;
+    }
+
+    _digT1 = (uint16_t)w1[0];
+    _digT2 = (int16_t)w1[1];
+    _digT3 = (int16_t)w1[2];
+    _digP1 = (uint16_t)w1[3];
+    _digP2 = (int16_t)w1[4];
+    _digP3 = (int16_t)w1[5];
+    _digP4 = (int16_t)w1[6];
+    _digP5 = (int16_t)w1[7];
+    _digP6 = (int16_t)w1[8];
+    _digP7 = (int16_t)w1[9];
+    _digP8 = (int16_t)w1[10];
+    _digP9 = (int16_t)w1[11];
+
+    // Согласно даташиту Bosch (разд. 4.3.5), регистр config (0xF5) надёжно записывается только в Sleep mode
+    if (!applyConfig()) {
+      return false;
+    }
+
+    // Дождаться окончания первого преобразования (osrs_t=x2, osrs_p=x16 -> до ~43 мс)
+    delay(45);
+    uint32_t measWaitMs = millis();
+    while ((read8(_addr, 0xF3) & 0x08) != 0 && (millis() - measWaitMs) < 100UL) {
+      delay(5);
+    }
+    return true;
+  }
+
+  bool isPresent() const { return _present; }
+  uint8_t address() const { return _addr; }
+  uint8_t chipId() const { return _chipId; }
+
+  bool read(float& outTempC, float& outPressHpa, float& outPressMmHg) {
+    if (!_present || _digT1 == 0 || _digP1 == 0) return false;
+    uint8_t d[6] = {0};
+    if (!readBytes(0xF7, d, 6)) {
+      _valid = false;
+      return false;
+    }
+
+    int32_t adcP = ((int32_t)d[0] << 12) | ((int32_t)d[1] << 4) | ((int32_t)d[2] >> 4);
+    int32_t adcT = ((int32_t)d[3] << 12) | ((int32_t)d[4] << 4) | ((int32_t)d[5] >> 4);
+    _lastAdcP = adcP;
+    _lastAdcT = adcT;
+
+    if (adcP == 0x80000 || adcT == 0x80000 ||
+        adcP <= 0 || adcT <= 0 ||
+        adcP >= 0xFFFFF || adcT >= 0xFFFFF) {
+      // Если датчик сбросился в Sleep mode — переинициализируем рабочие регистры
+      _ctrlMeas = read8(_addr, 0xF4);
+      if ((_ctrlMeas & 0x03) == 0) {
+        applyConfig();
+      }
+      _valid = false;
+      return false;
+    }
+
+    // Расчёт температуры (Bosch compensation)
+    int32_t var1 = ((((adcT >> 3) - ((int32_t)_digT1 << 1))) * ((int32_t)_digT2)) >> 11;
+    int32_t var2 = (((((adcT >> 4) - ((int32_t)_digT1)) * ((adcT >> 4) - ((int32_t)_digT1))) >> 12) *
+                    ((int32_t)_digT3)) >> 14;
+    int32_t tFine = var1 + var2;
+    float tempC = ((tFine * 5 + 128) >> 8) / 100.0f;
+
+    // Расчёт давления (64-битная формула Bosch без левых сдвигов отрицательных чисел)
+    int64_t pVar1 = ((int64_t)tFine) - 128000;
+    int64_t pVar2 = pVar1 * pVar1 * (int64_t)_digP6;
+    pVar2 = pVar2 + ((pVar1 * (int64_t)_digP5) * 131072LL);
+    pVar2 = pVar2 + (((int64_t)_digP4) * 34359738368LL);
+    pVar1 = ((pVar1 * pVar1 * (int64_t)_digP3) >> 8) + ((pVar1 * (int64_t)_digP2) * 4096LL);
+    pVar1 = (((((int64_t)1) << 47) + pVar1) * ((int64_t)_digP1)) >> 33;
+    if (pVar1 == 0) {
+      _valid = false;
+      return false;
+    }
+
+    int64_t p = 1048576 - adcP;
+    p = (((p << 31) - pVar2) * 3125) / pVar1;
+    pVar1 = (((int64_t)_digP9) * (p >> 13) * (p >> 13)) >> 25;
+    pVar2 = (((int64_t)_digP8) * p) >> 19;
+    p = ((p + pVar1 + pVar2) >> 8) + (((int64_t)_digP7) * 16LL);
+
+    float pa = (float)p / 256.0f;
+    float hpa = pa / 100.0f;
+    float mmhg = pa * 0.00750062f;
+
+    _lastTempC = tempC;
+    _lastPressHpa = hpa;
+    _lastPressMm = mmhg;
+
+    if (tempC < -45.0f || tempC > 85.0f || hpa < 300.0f || hpa > 1100.0f) {
+      _valid = false;
+      return false;
+    }
+
+    _valid = true;
+    outTempC = tempC;
+    outPressHpa = hpa;
+    outPressMmHg = mmhg;
+    return true;
+  }
+
+  bool isValid() const { return _valid; }
+  uint16_t digT1() const { return _digT1; }
+  int16_t  digT2() const { return _digT2; }
+  int16_t  digT3() const { return _digT3; }
+  uint16_t digP1() const { return _digP1; }
+  int16_t  digP2() const { return _digP2; }
+  int16_t  digP3() const { return _digP3; }
+  int16_t  digP4() const { return _digP4; }
+  int16_t  digP5() const { return _digP5; }
+  int16_t  digP6() const { return _digP6; }
+  int16_t  digP7() const { return _digP7; }
+  int16_t  digP8() const { return _digP8; }
+  int16_t  digP9() const { return _digP9; }
+  uint8_t  ctrlMeas()  const { return _ctrlMeas; }
+  uint8_t  configReg() const { return _configReg; }
+  int32_t  lastAdcP()  const { return _lastAdcP; }
+  int32_t  lastAdcT()  const { return _lastAdcT; }
+  float    lastTempC() const { return _lastTempC; }
+
+private:
+  uint8_t _addr = 0;
+  uint8_t _chipId = 0;
   bool _present = false;
   bool _valid = false;
-  float _tempC = NAN;
-  float _humPct = NAN;
 
-  // Ждёт начала pulse уровня level и измеряет его, не пропуская уже начавшийся pulse.
-  uint32_t measurePulse(uint8_t level, uint32_t timeoutUs) {
-    uint32_t waitStartUs = micros();
-    while (digitalRead(_pin) != level) {
-      if ((uint32_t)(micros() - waitStartUs) >= timeoutUs) return 0;
-    }
+  uint16_t _digT1 = 0;
+  int16_t  _digT2 = 0, _digT3 = 0;
+  uint16_t _digP1 = 0;
+  int16_t  _digP2 = 0, _digP3 = 0, _digP4 = 0, _digP5 = 0;
+  int16_t  _digP6 = 0, _digP7 = 0, _digP8 = 0, _digP9 = 0;
 
-    uint32_t pulseStartUs = micros();
-    while (digitalRead(_pin) == level) {
-      if ((uint32_t)(micros() - pulseStartUs) >= timeoutUs) return 0;
+  uint8_t _ctrlMeas = 0;
+  uint8_t _configReg = 0;
+  int32_t _lastAdcP = 0;
+  int32_t _lastAdcT = 0;
+  float   _lastTempC = NAN;
+  float   _lastPressHpa = NAN;
+  float   _lastPressMm = NAN;
+
+  bool applyConfig() {
+    // 1. Sleep mode; 2. t_sb=500ms(100), IIR=4(010), reserved=00 -> 0x88; 3. osrs_t=x2, osrs_p=x16, normal -> 0x57
+    if (!write8(0xF4, 0x00)) return false;
+    delay(2);
+    if (!write8(0xF5, 0x88)) return false;
+    if (!write8(0xF4, 0x57)) return false;
+    delay(2);
+    _configReg = read8(_addr, 0xF5);
+    _ctrlMeas  = read8(_addr, 0xF4);
+    return (_ctrlMeas & 0x03) == 0x03;
+  }
+
+  bool readCalWords(uint16_t words[12]) {
+    for (uint8_t i = 0; i < 12; ++i) {
+      if (!read16Le((uint8_t)(0x88 + i * 2), words[i])) return false;
     }
-    return (uint32_t)(micros() - pulseStartUs);
+    return true;
+  }
+
+  bool readBytesAddr(uint8_t addr, uint8_t reg, uint8_t* buf, size_t len) {
+    // Пробуем стандартный Repeated Start (sendStop=false), затем STOP+START для клонов
+    for (uint8_t mode = 0; mode < 2; ++mode) {
+      bool sendStop = (mode == 1);
+      Wire.beginTransmission(addr);
+      Wire.write(reg);
+      if (Wire.endTransmission(sendStop) != 0) continue;
+      size_t got = Wire.requestFrom((uint8_t)addr, (size_t)len, true);
+      if (got >= len && Wire.available() >= (int)len) {
+        for (size_t i = 0; i < len; ++i) buf[i] = (uint8_t)Wire.read();
+        while (Wire.available() > 0) (void)Wire.read();
+        return true;
+      }
+      while (Wire.available() > 0) (void)Wire.read();
+    }
+    return false;
+  }
+
+  uint8_t read8(uint8_t addr, uint8_t reg) {
+    uint8_t v = 0;
+    return readBytesAddr(addr, reg, &v, 1) ? v : 0;
+  }
+
+  bool read16Le(uint8_t reg, uint16_t& outVal) {
+    uint8_t b[2] = {0, 0};
+    if (!readBytes(_addr, reg, b, 2)) return false;
+    outVal = (uint16_t)(b[0] | ((uint16_t)b[1] << 8));
+    return true;
+  }
+
+  bool write8(uint8_t reg, uint8_t val) {
+    Wire.beginTransmission(_addr);
+    Wire.write(reg);
+    Wire.write(val);
+    return Wire.endTransmission() == 0;
+  }
+
+  bool readBytes(uint8_t reg, uint8_t* buf, size_t len) {
+    return readBytesAddr(_addr, reg, buf, len);
+  }
+
+  bool readBytes(uint8_t addr, uint8_t reg, uint8_t* buf, size_t len) {
+    return readBytesAddr(addr, reg, buf, len);
   }
 };
 
@@ -650,7 +961,8 @@ private:
 //  8. ГЛОБАЛЬНЫЕ ОБЪЕКТЫ И СОСТОЯНИЕ СИСТЕМЫ
 // ============================================================================
 Lcd2004I2C  lcd;
-Dht11Sensor dht11;
+Aht20Sensor aht20;
+Bmp280Sensor bmp280;
 Ds1302Rtc   rtc;
 Preferences  prefs;
 
@@ -669,6 +981,7 @@ float rawInTempC  = NAN;
 float rawInHumPct = NAN;
 float inTempC     = NAN;
 float inHumPct    = NAN;
+float inPressHpa  = NAN;  // BMP280 pressure for Serial diagnostics only; never rendered on LCD
 
 // Состояние интерфейса
 ScreenState screen = SCR_MAIN;
@@ -701,6 +1014,10 @@ uint32_t diagTestStartMs     = 0;
 uint32_t blueLedPulseUntilMs = 0;
 uint32_t ledPreviewUntilMs   = 0;
 uint32_t lastSensorStartMs   = 0;
+uint32_t lastBmpReadMs        = 0;
+uint32_t lastI2cRecoverMs     = 0;
+uint8_t  ahtFailStreak        = 0;
+uint8_t  bmpFailStreak        = 0;
 uint32_t lastStatsSaveMs     = 0;
 bool     statsDirty          = false;
 int      bootResetReason     = 0;
@@ -1224,7 +1541,8 @@ static void updateOutdoorStats(float outT, float outH) {
 }
 
 static void checkWarnings(const OutdoorData& od, bool& outSensorWarn, bool& outBleTimeout, bool& outLimitWarn) {
-  outSensorWarn = !dht11.isPresent() || !dht11.isValid() ||
+  outSensorWarn = !aht20.isPresent() || !aht20.isValid() ||
+                  !bmp280.isPresent() || !bmp280.isValid() ||
                   (od.hasPacket && od.sensorError);
   outBleTimeout = !od.hasPacket ? (millis() > BLE_TIMEOUT_MS) : ((millis() - od.lastRxMs) > BLE_TIMEOUT_MS);
 
@@ -1493,7 +1811,7 @@ static void updateIndicatorsAndAlarm(const OutdoorData& od) {
   bool blueOn = previewOn || (!nightNow && (now < blueLedPulseUntilMs));
   setStatusLed(PIN_LED_BLUE, LED_CH_BLUE, blueOn);
 
-  // Красный (GPIO25): отказ DHT11 / потеря BLE / выход за заданные пределы.
+  // Красный (GPIO25): отказ AHT20/BMP280 / потеря BLE / выход за заданные пределы.
   if (!alarmActive) {
     bool sWarn = false, bWarn = false, lWarn = false;
     checkWarnings(od, sWarn, bWarn, lWarn);
@@ -1838,9 +2156,9 @@ static void renderMainScreen(const OutdoorData& od) {
     } else if (od.hasPacket) {
       uint32_t ageS = (now - od.lastRxMs) / 1000UL;
       if (ageS > 999UL) ageS = 999UL;
-      snprintf(r3, sizeof(r3), "DHT11 OK  BLE:%3lus", (unsigned long)ageS);
+      snprintf(r3, sizeof(r3), "SENS:OK BLE:%3lus", (unsigned long)ageS);
     } else {
-      snprintf(r3, sizeof(r3), "DHT11 OK  BLE: wait ");
+      snprintf(r3, sizeof(r3), "SENS:OK BLE: wait ");
     }
   } else {
     // Страница проветривания: точка росы, конденсат, наружные условия и BLE.
@@ -1983,7 +2301,7 @@ static void renderCalibrationScreen() {
   snprintf(r1, sizeof(r1), "%cT:%+4.1f\x01" "C %cH:%+3d%%",
            (editField == 0) ? '\x04' : ' ', (double)tOff,
            (editField == 1) ? '\x04' : ' ', (int)cfg.inHumOffsetPct);
-  snprintf(r2, sizeof(r2), "Sensor: DHT11 GPIO4");
+  snprintf(r2, sizeof(r2), "AHT20+BMP280 I2C");
   snprintf(r3, sizeof(r3), "Edit:%-5s [OK=Next]", fNames[editField]);
   lcd.printLine(0, "=== CALIBRATION ====");
   lcd.printLine(1, r1);
@@ -2021,7 +2339,9 @@ static void renderDiagnosticsScreen(const OutdoorData& od) {
   if (diagTestRunning) return;
   char r1[21], r2[21], r3[21];
   if (diagPage == 0) {
-    snprintf(r1, sizeof(r1), "DHT11:%s GPIO4", dht11.isValid() ? "OK" : "ERR");
+    snprintf(r1, sizeof(r1), "AHT:%s BMP:%s",
+             (aht20.isPresent() && aht20.isValid()) ? "OK" : "ERR",
+             !bmp280.isPresent() ? "NO" : (bmp280.isValid() ? "OK" : "ERR"));
     snprintf(r2, sizeof(r2), "LCD:0x%02X RTC:%s",
              lcd.address(), rtcValid ? "OK" : "ERR");
     snprintf(r3, sizeof(r3), "[UP]Test   [DN]Page");
@@ -2120,12 +2440,13 @@ static void i2cRecoverAndScan() {
 }
 
 static void printDiagReport(uint32_t now, const OutdoorData& od) {
-  Serial.printf("[DIAG] rst=%d I2C=%u,%u->%u,%u[%s] LCD=0x%02X(bl=%d) DHT11=%d(ok=%d) RTC=%d(%02X,%02X) stuckBtn=%d%d%d%d\n",
+  Serial.printf("[DIAG] rst=%d I2C=%u,%u->%u,%u[%s] LCD=0x%02X(bl=%d) AHT=%d/%d BMP=%02X/%d RTC=%d(%02X,%02X) stuckBtn=%d%d%d%d\n",
                 bootResetReason,
                 (unsigned)i2cSdaBoot, (unsigned)i2cSclBoot,
                 (unsigned)i2cSdaPost, (unsigned)i2cSclPost, i2cScanList,
                 lcd.isPresent() ? lcd.address() : 0, (int)lcd.getBacklight(),
-                (int)dht11.isPresent(), (int)dht11.isValid(),
+                (int)aht20.isPresent(), (int)aht20.isValid(),
+                (unsigned)bmp280.address(), (int)bmp280.isValid(),
                 (int)rtcValid, (unsigned)rtc.lastRaw0(), (unsigned)rtc.lastRaw1(),
                 (int)btnStuckAtBoot[0], (int)btnStuckAtBoot[1],
                 (int)btnStuckAtBoot[2], (int)btnStuckAtBoot[3]);
@@ -2151,6 +2472,10 @@ static void printDiagReport(uint32_t now, const OutdoorData& od) {
                 (unsigned long)bleRxCount, (unsigned long)lostCnt, (unsigned long)anyCnt, (unsigned long)gapCnt,
                 bleGapParamStatus, bleGapStartStatus,
                 (int)(buzzerToneActive || alarmActive || diagTestRunning));
+  Serial.printf("[BMP] ok=%d addr=0x%02X id=0x%02X T=%.2fC P=%.2fhPa (Serial only) adcP=%ld adcT=%ld\n",
+                (int)bmp280.isValid(), (unsigned)bmp280.address(), (unsigned)bmp280.chipId(),
+                (double)bmp280.lastTempC(), (double)inPressHpa,
+                (long)bmp280.lastAdcP(), (long)bmp280.lastAdcT());
 }
 
 // ============================================================================
@@ -2207,31 +2532,59 @@ void setup() {
     Serial.println(F("[LCD] Not found at 0x27 or 0x3F!"));
   }
 
-  dht11.begin(PIN_DHT11);
+  bool okAht = aht20.begin();
+  bool okBmp = bmp280.begin();
   rtc.begin(PIN_RTC_RST, PIN_RTC_DAT, PIN_RTC_CLK);
   rtcValid = rtc.readTime(nowDt);
+
+  Serial.printf("[AHT20] %s (expected 0x38)\n", okAht ? "ACK" : "NOT FOUND/INIT ERROR");
+  Serial.printf("[BMP280] %s addr=0x%02X id=0x%02X\n",
+                okBmp ? "READY" : "NOT FOUND/INIT ERROR",
+                (unsigned)bmp280.address(), (unsigned)bmp280.chipId());
+  if (okBmp) {
+    Serial.printf("[BMP-CAL] ctrl=0x%02X cfg=0x%02X T1=%u T2=%d T3=%d P1=%u P2=%d P3=%d P4=%d P5=%d P6=%d P7=%d P8=%d P9=%d\n",
+                  (unsigned)bmp280.ctrlMeas(), (unsigned)bmp280.configReg(),
+                  (unsigned)bmp280.digT1(), (int)bmp280.digT2(), (int)bmp280.digT3(),
+                  (unsigned)bmp280.digP1(), (int)bmp280.digP2(), (int)bmp280.digP3(),
+                  (int)bmp280.digP4(), (int)bmp280.digP5(), (int)bmp280.digP6(),
+                  (int)bmp280.digP7(), (int)bmp280.digP8(), (int)bmp280.digP9());
+  }
   Serial.printf("[DS1302] %s\n", rtcValid ? "OK" : "CLOCK HALTED/ERROR");
 
-  // DHT11 требует времени после подачи питания; далее опрос идёт раз в 2 секунды.
-  delay(1000);
-  float dhtTempC = NAN, dhtHumPct = NAN;
-  bool dhtOk = dht11.read(dhtTempC, dhtHumPct);
-  if (dhtOk) {
-    rawInTempC = dhtTempC;
-    rawInHumPct = dhtHumPct;
+  // Первые измерения независимы: отказ одного датчика не блокирует другой или LCD.
+  float roomT = NAN, roomH = NAN;
+  if (aht20.trigger()) {
+    delay(90);
+    if (aht20.poll(roomT, roomH)) {
+      rawInTempC = roomT;
+      rawInHumPct = roomH;
+      ahtFailStreak = 0;
+      Serial.printf("[AHT20] OK T=%.1fC RH=%.1f%%\n", (double)roomT, (double)roomH);
+    } else {
+      rawInTempC = NAN;
+      rawInHumPct = NAN;
+      ahtFailStreak = 1;
+      Serial.println(F("[AHT20] READ ERROR (check SDA/SCL, 3V3, GND, address 0x38)"));
+    }
   } else {
     rawInTempC = NAN;
     rawInHumPct = NAN;
+    ahtFailStreak = 1;
+    Serial.println(F("[AHT20] TRIGGER ERROR (check I2C address 0x38)"));
+  }
+  float bmpTemp = NAN, bmpPressHpa = NAN, bmpPressMm = NAN;
+  if (bmp280.read(bmpTemp, bmpPressHpa, bmpPressMm)) {
+    inPressHpa = bmpPressHpa;
+    bmpFailStreak = 0;
+  } else {
+    inPressHpa = NAN;
+    bmpFailStreak = 1;
+    Serial.println(F("[BMP280] FIRST READ ERROR (expected address 0x76 or 0x77)"));
   }
   applyCalibration();
   updateIndoorStats();
   lastSensorStartMs = millis();
-  if (dhtOk) {
-    Serial.printf("[DHT11] OK GPIO%u T=%.1fC RH=%.1f%%\n",
-                  (unsigned)PIN_DHT11, (double)rawInTempC, (double)rawInHumPct);
-  } else {
-    Serial.printf("[DHT11] NO DATA on GPIO%u\n", (unsigned)PIN_DHT11);
-  }
+  lastBmpReadMs = lastSensorStartMs;
 
   lcd.printLine(2, " Init BLE radio...  ");
   Serial.println(F("[BLE] Initializing..."));
@@ -2346,19 +2699,62 @@ void loop() {
                   (unsigned long)bleLostCount);
   }
 
-  // 3. DHT11: краткий синхронный опрос раз в 2 секунды (сенсор требует интервал >= 1 с).
-  if ((now - lastSensorStartMs) >= SENSOR_PERIOD_MS) {
-    lastSensorStartMs = now;
+  // 3. AHT20: asynchronous T/RH read; BMP280 pressure read is diagnostic-only (Serial, never LCD).
+  if (aht20.isMeasuring()) {
     float t = NAN, h = NAN;
-    if (dht11.read(t, h)) {
+    if (aht20.poll(t, h)) {
       rawInTempC = t;
       rawInHumPct = h;
-    } else {
+      ahtFailStreak = 0;
+      applyCalibration();
+      updateIndoorStats();
+    } else if (!aht20.isMeasuring()) {
       rawInTempC = NAN;
       rawInHumPct = NAN;
+      if (ahtFailStreak < 250) ahtFailStreak++;
+      applyCalibration();
     }
-    applyCalibration();
-    updateIndoorStats();
+  } else if ((now - lastSensorStartMs) >= SENSOR_PERIOD_MS) {
+    lastSensorStartMs = now;
+    if (!aht20.trigger()) {
+      rawInTempC = NAN;
+      rawInHumPct = NAN;
+      if (ahtFailStreak < 250) ahtFailStreak++;
+      applyCalibration();
+    }
+  }
+
+  if ((now - lastBmpReadMs) >= SENSOR_PERIOD_MS) {
+    lastBmpReadMs = now;
+    float bmpTemp = NAN, bmpPressHpa = NAN, bmpPressMm = NAN;
+    if (bmp280.read(bmpTemp, bmpPressHpa, bmpPressMm)) {
+      inPressHpa = bmpPressHpa;
+      bmpFailStreak = 0;
+    } else {
+      inPressHpa = NAN;
+      if (bmpFailStreak < 250) bmpFailStreak++;
+    }
+  }
+
+  // Recover the shared bus after repeated sensor errors; then re-probe LCD and both sensors separately.
+  if ((ahtFailStreak >= 5 || bmpFailStreak >= 5) &&
+      (now - lastI2cRecoverMs) >= I2C_RECOVER_COOLDOWN_MS) {
+    lastI2cRecoverMs = now;
+    Serial.printf("[I2C] Recovery requested AHT-fail=%u BMP-fail=%u\n",
+                  (unsigned)ahtFailStreak, (unsigned)bmpFailStreak);
+    i2cRecoverAndScan();
+    bool recLcd = lcd.begin();
+    if (recLcd) lcd.setBacklight(!isNightTimeNow() && cfg.backlightOn);
+    bool recAht = aht20.begin();
+    bool recBmp = bmp280.begin();
+    ahtFailStreak = 0;
+    bmpFailStreak = 0;
+    lastSensorStartMs = now;
+    lastBmpReadMs = now;
+    Serial.printf("[I2C] Recovered scan=[%s] LCD=%d AHT20=%d BMP280=%d addr=0x%02X id=0x%02X lines=%u/%u\n",
+                  i2cScanList, (int)recLcd, (int)recAht, (int)recBmp,
+                  (unsigned)bmp280.address(), (unsigned)bmp280.chipId(),
+                  (unsigned)i2cSdaPost, (unsigned)i2cSclPost);
   }
 
   static uint32_t lastRtcReadMs = 0;

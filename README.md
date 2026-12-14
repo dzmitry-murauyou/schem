@@ -98,15 +98,26 @@ is no longer needed: the board is in section 5, already laid out and unrouted.)
 Every button header is `pin 1 = signal, pin 2 = GND`, so configure the four
 inputs as `INPUT_PULLUP` (pressed = LOW).
 
-### DHT11 on the current indoor firmware
+### Indoor sensors: AHT20 + BMP280
 
-The PCB was laid out for an I2C sensor: `J_SENSOR` is **not** a DHT11 data
-connector. Its pins remain `1 = 3.3 V`, `2 = GND`, `3 = SCL/GPIO22`,
-`4 = SDA/GPIO21`. The indoor firmware reads DHT11 DATA on the ESP32 DevKit's
-free `D4` pad (**GPIO4**), so run a separate DATA wire from the sensor to that
-pad. Do not connect DATA to either `J_SENSOR.3` or `.4`. For a bare DHT11
-without an onboard pull-up, add **4.7–10 kΩ from DATA to 3.3 V**; never pull
-DATA up to 5 V.
+The current indoor firmware uses **AHT20 (0x38)** for room temperature and
+humidity and **BMP280 (0x76/0x77)** for pressure diagnostics over the shared
+I2C bus (`SDA/GPIO21`, `SCL/GPIO22`). Connect the modules to `J_SENSOR`:
+`1 = 3.3 V`, `2 = GND`, `3 = SCL/GPIO22`, `4 = SDA/GPIO21`. BMP280 pressure is
+reported to Serial only; it is not shown on the LCD. Do **not** wire an indoor
+sensor DATA pin to GPIO4. GPIO4 belongs to the outdoor firmware's **DHT22**
+data line, not an indoor DHT11.
+
+The `J_SENSOR` supply is 3.3 V. A `5V` marking on a BMP280 breakout may refer
+to its input supply only; it does not prove that SDA/SCL are 5 V tolerant. Keep
+the I2C lines at 3.3 V and verify the exact module and LCD-backpack pull-ups
+before connecting them to the ESP32. If the adapter pulls the bus to 5 V, use
+an appropriate level shifter or 3.3 V pull-ups.
+
+If the room unit still displays `GPIO4 / DHT11`, it is running an older
+firmware image; editing or pushing the source does not flash the ESP32. Upload
+`firmware/indoor_station/indoor_station.ino` to the **indoor** board. That sketch
+uses AHT20 and BMP280 on I2C.
 
 ### Power reservoir
 

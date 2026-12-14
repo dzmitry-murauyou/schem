@@ -57,7 +57,7 @@ is no longer needed: the board is in section 5, already laid out and unrouted.)
 | 3 | Resistors were designators **U4, U5, U6** with SPICE prefix `U` and value `R0805测试` (a test placeholder) | Renamed **R1, R2, R3**, prefix `R`, value **220 Ω** |
 | 4 | Resistors had no stated value and were in the wrong place relative to the LEDs | Each LED is now `GPIO → 220R → anode`, cathode → GND |
 | 5 | Power input `H1` was a **1.27 mm pitch** header (`HX-PZ1.27-1X2P-ZZ`) | `J_PWR`, 2-pin **2.54 mm**, pin 1 = +5 V, pin 2 = GND (USB-C pigtail) |
-| 6 | The **AHT20 + BMP280 sensor was missing entirely** | Added `J_SENSOR`, 4-pin header, VCC on the **3.3 V** rail |
+| 6 | The **indoor BMP280 sensor connection was missing** | Added `J_SENSOR`, a 4-pin I²C header with VCC on the **3.3 V** rail |
 | 7 | No 3.3 V rail was used anywhere | `+3V3` net created from ESP32 `3V3`, feeding the sensor only |
 | 8 | LCD was `U1` "Display", an unnamed 1×4 header with SCL/SDA/VCC/GND | `J_LCD` — LCD 2004 + I2C backpack, 4-pin, VCC on **+5 V** |
 | 9 | RTC connector `U3` was a 6.35 mm-pitch 1×5 header (a mains-style connector) | `J_RTC` — 5-pin **2.54 mm**: RST / DAT / CLK / VCC / GND |
@@ -98,27 +98,38 @@ is no longer needed: the board is in section 5, already laid out and unrouted.)
 Every button header is `pin 1 = signal, pin 2 = GND`, so configure the four
 inputs as `INPUT_PULLUP` (pressed = LOW).
 
-### Indoor sensors: AHT20 + BMP280
+### Indoor sensor: BMP280
 
-The indoor firmware uses **AHT20 (0x38)** for room relative humidity only;
-its temperature reading is ignored. **BMP280** (I2C address `0x76` or `0x77`,
-chip ID `0x58` only) supplies both room temperature and air pressure. A BME280
-(`0x60`) is not accepted. Connect the modules to `J_SENSOR` on the shared I2C
-bus (`SDA/GPIO21`, `SCL/GPIO22`): `1 = 3.3 V`, `2 = GND`, `3 = SCL/GPIO22`,
-`4 = SDA/GPIO21`. BMP280 pressure is reported to Serial diagnostics only; it
-is not shown on the LCD. Do **not** wire an indoor sensor DATA pin to GPIO4.
-GPIO4 belongs to the outdoor firmware's **DHT22** data line, not an indoor DHT11.
+The indoor firmware uses a **BMP280 only**. It accepts chip ID `0x58` at I²C
+address `0x76` or `0x77`; a BME280 (`0x60`) is deliberately rejected. The
+BMP280 supplies room temperature and pressure; it does not measure room
+humidity. Pressure samples are kept in RAM at five-minute intervals. After at
+least one hour of history (rebuilt after each reboot), the firmware reports a
+qualitative outlook from the pressure trend normalized to three hours: ≤−3 hPa
+means rain risk; (−3, −1] hPa worsening; (−1, +1) hPa stable; [+1, +3) hPa
+improving; and ≥+3 hPa clearing. This is a heuristic, not a guaranteed forecast.
+The raw pressure value is available only in diagnostics (Serial Monitor and
+LCD). LCD Diagnostics page 1 shows BMP280/RTC status, room temperature, and
+rounded pressure; page 2 shows BLE reception metrics, or wait/gap status before
+the first packet. Normal forecast pages do not show numeric pressure.
 
-The `J_SENSOR` supply is 3.3 V. A `5V` marking on a BMP280 breakout may refer
-to its input supply only; it does not prove that SDA/SCL are 5 V tolerant. Keep
-the I2C lines at 3.3 V and verify the exact module and LCD-backpack pull-ups
-before connecting them to the ESP32. If the adapter pulls the bus to 5 V, use
-an appropriate level shifter or 3.3 V pull-ups.
+Connect the BMP280 to `J_SENSOR` on the shared I²C bus (`SDA/GPIO21`,
+`SCL/GPIO22`): `1 = 3.3 V`, `2 = GND`, `3 = SCL/GPIO22`,
+`4 = SDA/GPIO21`. The `J_SENSOR` supply is 3.3 V. A `5V` marking on a BMP280
+breakout may refer to its input supply only; it does not prove that SDA/SCL
+are 5 V tolerant. Keep the I²C lines at 3.3 V and verify the exact module and
+LCD-backpack pull-ups before connecting them to the ESP32. If the adapter
+pulls the bus to 5 V, use an appropriate level shifter or 3.3 V pull-ups.
 
-If the room unit still displays `GPIO4 / DHT11`, it is running an older
-firmware image; editing or pushing the source does not flash the ESP32. Upload
-`firmware/indoor_station/indoor_station.ino` to the **indoor** board. That sketch
-uses AHT20 humidity and BMP280 temperature/pressure on I2C.
+These source changes do not program the physical device. No build, upload, or
+hardware test is claimed; the updated screens require a successful compile and
+upload to the indoor ESP32.
+
+### Outdoor sensor (unchanged)
+
+The outdoor firmware still reads its DHT22 on GPIO4 and sends outdoor
+temperature and humidity in BLE advertising packets. This outdoor pin
+assignment is separate from the indoor BMP280 configuration.
 
 ### Power reservoir
 
@@ -160,8 +171,8 @@ These are judgement calls I could not make from the spec alone:
 
 The sheet is organised left-to-right:
 
-* **left column** — power input, DS1302, AHT20/BMP280, LCD 2004 (all the 5 V /
-  3.3 V / I2C modules that hang off the ESP32's left-hand pins)
+* **left column** — power input, DS1302, BMP280 sensor connection, LCD 2004 (all
+  the 5 V / 3.3 V / I2C modules that hang off the ESP32's left-hand pins)
 * **centre** — `U1`, ESP32 DevKit V1, 30-pin
 * **right column** — buttons, then the 220 Ω resistors and their LEDs, with the
   buzzer below

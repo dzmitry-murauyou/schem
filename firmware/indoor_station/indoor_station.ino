@@ -6,11 +6,10 @@
  *  Среда:      Arduino IDE (поддержка ESP32 Arduino Core 2.x и 3.x)
  *  Внешние библиотеки НЕ требуются (все драйверы I2C/DS1302/LCD встроенные).
  *
- *  Комнатные датчики и LCD используют I2C (SDA=GPIO21, SCL=GPIO22, 100 кГц):
- *    - AHT20 (0x38): комнатная относительная влажность; собственная температура не используется.
- *    - BMP280 (только chip ID 0x58, адрес 0x76/0x77): комнатная температура и давление.
- *    - Давление доступно в Serial diagnostics; на LCD оно не выводится.
- *    - GPIO4 во внутреннем блоке не используется; наружный DHT22 передаёт данные по BLE.
+ *  Комнатный датчик и LCD используют I2C (SDA=GPIO21, SCL=GPIO22, 100 кГц):
+ *    - BMP280 (только chip ID 0x58, адрес 0x76/0x77): комнатная температура и барометрический прогноз.
+ *    - Числовое значение давления доступно только в диагностике.
+ *    - Наружные показания DHT22 поступают по BLE.
  *    - LCD 2004 / PCF8574: поиск 0x27/0x3F.
  *    - J_SENSOR по netlist: 1=3.3V, 2=GND, 3=SCL, 4=SDA.
  *      Питание сенсорного модуля — 3.3 В, общий GND; SDA/SCL должны быть
@@ -89,7 +88,7 @@ static const uint8_t PIN_BTN_BACK  = 23;  // SB4 (перенесено с GPIO32
 
 // Тайминги и параметры
 static const uint32_t BLE_TIMEOUT_MS         = 180000UL;  // 180 с (согласно табл. 3.2 записки)
-static const uint32_t SENSOR_PERIOD_MS       = 2000UL;    // период опроса комнатных I2C-сенсоров
+static const uint32_t SENSOR_PERIOD_MS       = 2000UL;    // период опроса комнатного BMP280
 static const uint32_t I2C_RECOVER_COOLDOWN_MS = 15000UL;  // пауза между попытками восстановления общей I2C-шины
 static const uint32_t BLE_SCAN_TIME_S        = 10;        // окно неблокирующего BLE-скана (10 с с автоперезапуском)
 static const uint32_t STATS_SAVE_INTERVAL_MS = 600000UL;  // запись min/max статистики в NVS не чаще раз в 10 мин
@@ -99,6 +98,11 @@ static const uint32_t AUTO_PAGE_PAUSE_MS     = 30000UL;   // пауза авто
 static const uint8_t  ALARM_SNOOZE_MIN       = 5;         // длительность отсрочки будильника (Snooze), мин
 static const uint32_t ALARM_MAX_RING_MS      = 180000UL;  // автоотключение будильника через 3 минуты
 static const uint8_t  OUT_HIST_LEN           = 12;        // история уличной температуры для расчёта тренда °C/ч
+static const uint8_t  PRESSURE_HISTORY_LEN   = 37;        // до 3 ч барометрических отсчётов с шагом 5 мин
+static const uint32_t PRESSURE_SAMPLE_MS     = 300000UL;  // шаг выборки барометрического тренда: 5 мин
+static const uint32_t PRESSURE_MIN_TREND_MS  = 3600000UL; // минимум 1 ч перед выдачей прогноза
+static const uint32_t PRESSURE_TREND_WINDOW_MS = 10800000UL; // нормирование тренда к 3 ч
+static const uint32_t PRESSURE_STALE_MS      = 900000UL;  // сброс истории после перерыва более 15 мин
 
 // ============================================================================
 //  2. ПОЛЬЗОВАТЕЛЬСКИЕ ТИПЫ И СТРУКТУРЫ (ОБЪЯВЛЕНЫ ДО ФУНКЦИЙ ДЛЯ ARDUINO IDE)
@@ -123,18 +127,25 @@ struct Settings {
   int16_t inTempMaxC;
   int16_t outTempMinC;
   int16_t outTempMaxC;
-  uint8_t inHumMaxPct;
   bool    nightModeEnabled;
   uint8_t nightStartHour;
   uint8_t nightEndHour;
-  int8_t  inTempOffHalfC;   // поправка T в помещении в шагах по 0.5 °C (-20..+20)
-  int8_t  inHumOffsetPct;   // поправка влажности в помещении в % (-25..+25)
+  int8_t  inTempOffHalfC;   // поправка комнатной температуры в шагах по 0.5 °C (-20..+20)
   bool    hourChime;        // дневной мягкий сигнал начала часа
   bool    autoPage;         // автоперелистывание страниц главного экрана
   uint8_t ledBrightPct;     // программная яркость светодиодов HL1..HL3 в % (5..100)
 };
 
 struct Stats {
+  float minInT, maxInT;
+  float minOutT, maxOutT;
+  float minOutH, maxOutH;
+  bool  hasIn;
+  bool  hasOut;
+};
+
+// Старые layout нужны только для однократного переноса сохранённых min/max из NVS.
+struct LegacyStats {
   float minInT, maxInT;
   float minInH, maxInH;
   float minOutT, maxOutT;
@@ -143,7 +154,6 @@ struct Stats {
   bool  hasOut;
 };
 
-// Старый layout нужен только для однократного переноса сохранённых min/max из NVS.
 struct LegacyStatsWithPressure {
   float minInT, maxInT;
   float minInH, maxInH;
@@ -192,18 +202,19 @@ struct ButtonTracker {
   bool     allowRepeat;
 };
 
-struct VentInfo {
-  bool        hasInDew;
-  bool        hasOutData;
-  bool        condenseRisk;
-  bool        frostWarn;
-  bool        iceRisk;
-  float       dewInC;
-  float       ahInGm3;
-  float       ahOutGm3;
-  float       ahDiffGm3;    // ahOut - ahIn
-  const char* advice8;      // до 8 символов: OPEN OK / NO SHUT / DRY AIR / SHRT VNT / WAIT BLE
-  const char* comfort;
+enum WeatherForecast : uint8_t {
+  WX_NO_DATA = 0,
+  WX_LEARNING,
+  WX_STABLE,
+  WX_IMPROVING,
+  WX_CLEARING,
+  WX_WORSENING,
+  WX_RAIN_RISK
+};
+
+struct PressureSample {
+  uint32_t ms;
+  float    hPa;
 };
 
 struct OutTempSample {
@@ -432,131 +443,7 @@ private:
 };
 
 // ============================================================================
-//  4. ДРАЙВЕР ДАТЧИКА AHT20 (I2C 0x38, НЕБЛОКИРУЮЩИЙ ОПРОС)
-// ============================================================================
-class Aht20Sensor {
-public:
-  static const uint8_t I2C_ADDR = 0x38;
-
-  bool begin() {
-    _present = false;
-    _measuring = false;
-    _valid = false;
-    delay(40);
-    Wire.beginTransmission(I2C_ADDR);
-    if (Wire.endTransmission() != 0) return false;
-    _present = true;
-
-    uint8_t st = readStatus();
-    if ((st & 0x08) == 0) {
-      Wire.beginTransmission(I2C_ADDR);
-      Wire.write(0xBE);
-      Wire.write(0x08);
-      Wire.write(0x00);
-      if (Wire.endTransmission() != 0) {
-        _present = false;
-        return false;
-      }
-      delay(10);
-      st = readStatus();
-    }
-    if ((st & 0x08) == 0) {
-      _present = false;
-      return false;
-    }
-    return true;
-  }
-
-  bool isPresent() const { return _present; }
-
-  bool trigger() {
-    if (!_present) return false;
-    Wire.beginTransmission(I2C_ADDR);
-    Wire.write(0xAC);
-    Wire.write(0x33);
-    Wire.write(0x00);
-    if (Wire.endTransmission() != 0) {
-      _valid = false;
-      return false;
-    }
-    _measuring = true;
-    _triggerMs = millis();
-    return true;
-  }
-
-  // Возвращает true, когда новое измерение завершено (через >= 85 мс после trigger)
-  bool poll(float& outTemp, float& outHum) {
-    if (!_measuring) return false;
-    if (millis() - _triggerMs < 85UL) return false;
-
-    uint8_t d[7] = {0};
-    uint8_t n = Wire.requestFrom((uint8_t)I2C_ADDR, (uint8_t)7);
-    if (n < 7) {
-      if (millis() - _triggerMs > 150UL) {
-        _measuring = false;
-        _valid = false;
-      }
-      return false;
-    }
-    for (uint8_t i = 0; i < 7; ++i) d[i] = Wire.read();
-
-    if (d[0] & 0x80) {  // датчик ещё занят
-      if (millis() - _triggerMs > 150UL) {
-        _measuring = false;
-        _valid = false;
-      }
-      return false;
-    }
-    _measuring = false;
-
-    if (calcCrc8(d, 6) != d[6]) {
-      _valid = false;
-      return false;
-    }
-
-    uint32_t rawH = ((uint32_t)d[1] << 12) | ((uint32_t)d[2] << 4) | ((uint32_t)(d[3] >> 4));
-    uint32_t rawT = (((uint32_t)(d[3] & 0x0F)) << 16) | ((uint32_t)d[4] << 8) | (uint32_t)d[5];
-
-    float hum  = (float)rawH * 100.0f / 1048576.0f;
-    float temp = (float)rawT * 200.0f / 1048576.0f - 50.0f;
-
-    if (hum < 0.0f) hum = 0.0f;
-    if (hum > 100.0f) hum = 100.0f;
-    if (temp < -40.0f || temp > 85.0f) {
-      _valid = false;
-      return false;
-    }
-
-    _temp = temp;
-    _hum  = hum;
-    _valid = true;
-    outTemp = _temp;
-    outHum  = _hum;
-    return true;
-  }
-
-  bool isMeasuring() const { return _measuring; }
-  bool isValid() const { return _valid; }
-
-private:
-  bool _present = false;
-  bool _measuring = false;
-  bool _valid = false;
-  uint32_t _triggerMs = 0;
-  float _temp = NAN;
-  float _hum  = NAN;
-
-  uint8_t readStatus() {
-    Wire.beginTransmission(I2C_ADDR);
-    Wire.write(0x71);
-    if (Wire.endTransmission() != 0) return 0;
-    if (Wire.requestFrom((uint8_t)I2C_ADDR, (uint8_t)1) < 1) return 0;
-    return Wire.read();
-  }
-};
-
-// ============================================================================
-//  5. ДРАЙВЕР ДАТЧИКА BMP280 (ТЕМПЕРАТУРА + ДАВЛЕНИЕ; I2C 0x76 ИЛИ 0x77)
+//  4. ДРАЙВЕР ДАТЧИКА BMP280 (ТЕМПЕРАТУРА + БАРОМЕТРИЧЕСКИЕ ОТСЧЁТЫ)
 // ============================================================================
 class Bmp280Sensor {
 public:
@@ -964,7 +851,6 @@ private:
 //  8. ГЛОБАЛЬНЫЕ ОБЪЕКТЫ И СОСТОЯНИЕ СИСТЕМЫ
 // ============================================================================
 Lcd2004I2C  lcd;
-Aht20Sensor aht20;
 Bmp280Sensor bmp280;
 Ds1302Rtc   rtc;
 Preferences  prefs;
@@ -981,10 +867,8 @@ volatile bool bleScanDone = true;
 DateTime nowDt = {0, 0, 12, 11, 11, 2026};
 bool  rtcValid    = false;
 float rawInTempC  = NAN;
-float rawInHumPct = NAN;
 float inTempC     = NAN;
-float inHumPct    = NAN;
-float inPressHpa  = NAN;  // BMP280 pressure for Serial diagnostics only; never rendered on LCD
+float inPressHpa  = NAN;  // текущий барометрический отсчёт: прогноз и диагностические экраны/Serial
 
 // Состояние интерфейса
 ScreenState screen = SCR_MAIN;
@@ -1016,10 +900,8 @@ uint8_t  diagTestPhase       = 0;
 uint32_t diagTestStartMs     = 0;
 uint32_t blueLedPulseUntilMs = 0;
 uint32_t ledPreviewUntilMs   = 0;
-uint32_t lastSensorStartMs   = 0;
 uint32_t lastBmpReadMs        = 0;
 uint32_t lastI2cRecoverMs     = 0;
-uint8_t  ahtFailStreak        = 0;
 uint8_t  bmpFailStreak        = 0;
 uint32_t lastStatsSaveMs     = 0;
 bool     statsDirty          = false;
@@ -1054,8 +936,11 @@ uint32_t lastAutoPageMs      = 0;
 uint32_t nightWakeUntilMs                = 0;
 bool     prevInNightMode                 = false;
 
-// Буфер истории уличной температуры (для тренда °C/ч)
+// Буферы трендов для наружной температуры и барометрического прогноза.
 OutTempSample outTempHist[OUT_HIST_LEN]  = {};
+PressureSample pressureHistory[PRESSURE_HISTORY_LEN] = {};
+uint8_t       pressureHistoryHead        = 0;
+uint8_t       pressureHistoryCount       = 0;
 uint8_t       outHistHead                = 0;
 uint8_t       outHistCount               = 0;
 
@@ -1233,7 +1118,6 @@ static bool startBleScanCycle() {
 // ============================================================================
 static void resetStatsData() {
   stats.minInT = 999.0f;      stats.maxInT = -999.0f;
-  stats.minInH = 999.0f;      stats.maxInH = -999.0f;
   stats.minOutT = 999.0f;     stats.maxOutT = -999.0f;
   stats.minOutH = 999.0f;     stats.maxOutH = -999.0f;
   stats.hasIn = false;
@@ -1252,12 +1136,10 @@ static void saveSettings() {
   prefs.putShort("inTmax",  cfg.inTempMaxC);
   prefs.putShort("outTmin", cfg.outTempMinC);
   prefs.putShort("outTmax", cfg.outTempMaxC);
-  prefs.putUChar("inHmax",  cfg.inHumMaxPct);
   prefs.putBool("n_on",     cfg.nightModeEnabled);
   prefs.putUChar("n_sh",    cfg.nightStartHour);
   prefs.putUChar("n_eh",    cfg.nightEndHour);
   prefs.putShort("t_off",   (int16_t)cfg.inTempOffHalfC);
-  prefs.putShort("h_off",   (int16_t)cfg.inHumOffsetPct);
   prefs.putBool("chime",    cfg.hourChime);
   prefs.putBool("autopg",   cfg.autoPage);
   prefs.putUChar("led_pct", cfg.ledBrightPct);
@@ -1284,12 +1166,10 @@ static void loadNvs() {
   cfg.inTempMaxC       = prefs.getShort("inTmax", 28);
   cfg.outTempMinC      = prefs.getShort("outTmin", -25);
   cfg.outTempMaxC      = prefs.getShort("outTmax", 35);
-  cfg.inHumMaxPct      = prefs.getUChar("inHmax", 70);
   cfg.nightModeEnabled = prefs.getBool("n_on", false);
   cfg.nightStartHour   = prefs.getUChar("n_sh", 23);
   cfg.nightEndHour     = prefs.getUChar("n_eh", 7);
   cfg.inTempOffHalfC   = (int8_t)constrain((int)prefs.getShort("t_off", 0), -20, 20);
-  cfg.inHumOffsetPct   = (int8_t)constrain((int)prefs.getShort("h_off", 0), -25, 25);
   cfg.hourChime        = prefs.getBool("chime", false);
   cfg.autoPage         = prefs.getBool("autopg", false);
   cfg.ledBrightPct     = (uint8_t)constrain((int)prefs.getUChar("led_pct", 25), 5, 100);
@@ -1305,8 +1185,19 @@ static void loadNvs() {
     if (prefs.getBytes("stats", &oldStats, sizeof(oldStats)) == sizeof(oldStats)) {
       stats.minInT = oldStats.minInT;
       stats.maxInT = oldStats.maxInT;
-      stats.minInH = oldStats.minInH;
-      stats.maxInH = oldStats.maxInH;
+      stats.minOutT = oldStats.minOutT;
+      stats.maxOutT = oldStats.maxOutT;
+      stats.minOutH = oldStats.minOutH;
+      stats.maxOutH = oldStats.maxOutH;
+      stats.hasIn = oldStats.hasIn;
+      stats.hasOut = oldStats.hasOut;
+      statsDirty = true;
+    }
+  } else if (savedStatsLen == sizeof(LegacyStats)) {
+    LegacyStats oldStats{};
+    if (prefs.getBytes("stats", &oldStats, sizeof(oldStats)) == sizeof(oldStats)) {
+      stats.minInT = oldStats.minInT;
+      stats.maxInT = oldStats.maxInT;
       stats.minOutT = oldStats.minOutT;
       stats.maxOutT = oldStats.maxOutT;
       stats.minOutH = oldStats.minOutH;
@@ -1420,11 +1311,9 @@ static uint8_t daysInMonth(uint8_t m, uint16_t y) {
 }
 
 static void updateIndoorStats() {
-  if (isnan(inTempC) || isnan(inHumPct)) return;
+  if (isnan(inTempC)) return;
   if (!stats.hasIn || inTempC < stats.minInT) { stats.minInT = inTempC; statsDirty = true; }
   if (!stats.hasIn || inTempC > stats.maxInT) { stats.maxInT = inTempC; statsDirty = true; }
-  if (!stats.hasIn || inHumPct < stats.minInH) { stats.minInH = inHumPct; statsDirty = true; }
-  if (!stats.hasIn || inHumPct > stats.maxInH) { stats.maxInH = inHumPct; statsDirty = true; }
   stats.hasIn = true;
 }
 
@@ -1432,76 +1321,94 @@ static void applyCalibration() {
   inTempC = isnan(rawInTempC)
               ? NAN
               : rawInTempC + (float)cfg.inTempOffHalfC * 0.5f;
-  inHumPct = isnan(rawInHumPct)
-              ? NAN
-              : constrain(rawInHumPct + (float)cfg.inHumOffsetPct, 0.0f, 100.0f);
 }
 
-static float calcDewPointC(float tempC, float humPct) {
-  if (isnan(tempC) || isnan(humPct) || humPct < 1.0f) return NAN;
-  float h = constrain(humPct, 1.0f, 100.0f);
-  float gamma = logf(h / 100.0f) + (17.625f * tempC) / (243.04f + tempC);
-  float denom = 17.625f - gamma;
-  if (fabsf(denom) < 0.001f) return NAN;
-  return (243.04f * gamma) / denom;
+static void recordPressureSample(float hPa, uint32_t now) {
+  if (isnan(hPa) || hPa < 300.0f || hPa > 1100.0f) return;
+  if (pressureHistoryCount > 0) {
+    uint8_t latest = (uint8_t)((pressureHistoryHead + PRESSURE_HISTORY_LEN - 1U) % PRESSURE_HISTORY_LEN);
+    uint32_t gapMs = now - pressureHistory[latest].ms;
+    if (gapMs < PRESSURE_SAMPLE_MS) return;
+    if (gapMs > PRESSURE_STALE_MS) {
+      pressureHistoryHead = 0;
+      pressureHistoryCount = 0;
+    }
+  }
+  pressureHistory[pressureHistoryHead].ms = now;
+  pressureHistory[pressureHistoryHead].hPa = hPa;
+  pressureHistoryHead = (uint8_t)((pressureHistoryHead + 1U) % PRESSURE_HISTORY_LEN);
+  if (pressureHistoryCount < PRESSURE_HISTORY_LEN) pressureHistoryCount++;
 }
 
-static float calcAbsHumidityGm3(float tempC, float humPct) {
-  if (isnan(tempC) || isnan(humPct)) return NAN;
-  float sat = 6.112f * expf((17.67f * tempC) / (tempC + 243.5f));
-  return (sat * humPct * 2.1674f) / (273.15f + tempC);
+static bool getPressureChange3h(uint32_t now, float& delta3hHpa, uint32_t& spanMs) {
+  delta3hHpa = NAN;
+  spanMs = 0;
+  if (pressureHistoryCount < 2 || isnan(inPressHpa)) return false;
+
+  uint8_t oldest = (uint8_t)((pressureHistoryHead + PRESSURE_HISTORY_LEN - pressureHistoryCount) % PRESSURE_HISTORY_LEN);
+  uint8_t latest = (uint8_t)((pressureHistoryHead + PRESSURE_HISTORY_LEN - 1U) % PRESSURE_HISTORY_LEN);
+  if ((now - pressureHistory[latest].ms) > PRESSURE_STALE_MS) return false;
+
+  spanMs = now - pressureHistory[oldest].ms;
+  if (spanMs < PRESSURE_MIN_TREND_MS ||
+      spanMs > (PRESSURE_TREND_WINDOW_MS + PRESSURE_SAMPLE_MS)) return false;
+
+  float deltaHpa = inPressHpa - pressureHistory[oldest].hPa;
+  delta3hHpa = deltaHpa * ((float)PRESSURE_TREND_WINDOW_MS / (float)spanMs);
+  return true;
 }
 
-static VentInfo computeVentInfo(const OutdoorData& od, bool bleTimeout) {
-  VentInfo v{};
-  v.dewInC    = calcDewPointC(inTempC, inHumPct);
-  v.ahInGm3   = calcAbsHumidityGm3(inTempC, inHumPct);
-  v.hasInDew  = !isnan(v.dewInC) && !isnan(v.ahInGm3);
+static WeatherForecast getWeatherForecast(uint32_t now, float& delta3hHpa, uint32_t& spanMs) {
+  delta3hHpa = NAN;
+  spanMs = 0;
+  if (!bmp280.isPresent() || isnan(inPressHpa)) return WX_NO_DATA;
+  if (!getPressureChange3h(now, delta3hHpa, spanMs)) return WX_LEARNING;
 
-  v.comfort = "OK";
-  if (!isnan(inTempC) && !isnan(inHumPct)) {
-    if (inTempC < 18.0f)       v.comfort = "COLD";
-    else if (inTempC > 26.0f)  v.comfort = "HOT";
-    else if (inHumPct < 30.0f) v.comfort = "DRY";
-    else if (inHumPct > 65.0f) v.comfort = "WET";
-    else                       v.comfort = "COMFORT";
+  // Heuristic barometer forecast from the pressure change normalized to a 3-hour window.
+  if (delta3hHpa <= -3.0f) return WX_RAIN_RISK;
+  if (delta3hHpa <= -1.0f) return WX_WORSENING;
+  if (delta3hHpa >= 3.0f) return WX_CLEARING;
+  if (delta3hHpa >= 1.0f) return WX_IMPROVING;
+  return WX_STABLE;
+}
+
+static const char* weatherForecastText(WeatherForecast forecast) {
+  switch (forecast) {
+    case WX_NO_DATA:   return "NO DATA";
+    case WX_LEARNING:  return "LEARNING";
+    case WX_STABLE:    return "STABLE";
+    case WX_IMPROVING: return "IMPROVING";
+    case WX_CLEARING:  return "CLEARING";
+    case WX_WORSENING: return "WORSENING";
+    case WX_RAIN_RISK: return "RAIN RISK";
+    default:           return "NO DATA";
   }
+}
 
-  v.hasOutData = od.hasPacket && !od.sensorError && !bleTimeout;
-  if (!v.hasOutData) {
-    v.advice8 = "WAIT BLE";
-    return v;
+static const char* weatherForecastShort(WeatherForecast forecast) {
+  switch (forecast) {
+    case WX_NO_DATA:   return "WAIT";
+    case WX_LEARNING:  return "LEARN";
+    case WX_STABLE:    return "STABLE";
+    case WX_IMPROVING: return "BETTER";
+    case WX_CLEARING:  return "CLEAR";
+    case WX_WORSENING: return "WORSE";
+    case WX_RAIN_RISK: return "RAIN";
+    default:           return "WAIT";
   }
+}
 
-  v.ahOutGm3  = calcAbsHumidityGm3(od.tempC, od.humPct);
-  float rawDiff = (v.hasInDew && !isnan(v.ahOutGm3)) ? (v.ahOutGm3 - v.ahInGm3) : 0.0f;
-  v.ahDiffGm3 = constrain(rawDiff, -99.9f, 99.9f);
-
-  // Заморозки и риск гололёда
-  v.frostWarn = (od.tempC <= 2.5f && od.tempC >= -5.0f);
-  v.iceRisk   = (od.tempC <= 1.0f && od.tempC >= -5.0f && od.humPct >= 75.0f);
-
-  // Оценка температуры внутреннего стекла окна и риска конденсата
-  if (v.hasInDew && !isnan(inTempC)) {
-    float glassEstC = 0.72f * inTempC + 0.28f * od.tempC;
-    v.condenseRisk = (glassEstC <= (v.dewInC + 0.8f)) || (inHumPct >= 72.0f);
+static const char* weatherTrendText(WeatherForecast forecast) {
+  switch (forecast) {
+    case WX_NO_DATA:   return "NO DATA";
+    case WX_LEARNING:  return "COLLECTING";
+    case WX_STABLE:    return "STEADY";
+    case WX_IMPROVING: return "RISING";
+    case WX_CLEARING:  return "RISING FAST";
+    case WX_WORSENING: return "FALLING";
+    case WX_RAIN_RISK: return "FALLING FAST";
+    default:           return "NO DATA";
   }
-
-  // Совет по проветриванию
-  if (!v.hasInDew || isnan(v.ahOutGm3)) {
-    v.advice8 = "NO IN  ";
-  } else if (od.tempC < -10.0f && inHumPct <= 55.0f) {
-    v.advice8 = "SHRT VNT";
-  } else if (v.ahDiffGm3 <= -0.8f && (inHumPct >= 42.0f || inTempC >= 22.0f)) {
-    v.advice8 = "OPEN OK ";
-  } else if (v.ahDiffGm3 >= 1.0f && inHumPct >= 52.0f) {
-    v.advice8 = "NO SHUT ";
-  } else if (inHumPct < 35.0f && v.ahDiffGm3 > 0.3f) {
-    v.advice8 = "OPEN HUM";
-  } else {
-    v.advice8 = "NEUTRAL ";
-  }
-  return v;
 }
 
 static void recordOutdoorTempSample(float tempC, uint32_t now) {
@@ -1544,15 +1451,13 @@ static void updateOutdoorStats(float outT, float outH) {
 }
 
 static void checkWarnings(const OutdoorData& od, bool& outSensorWarn, bool& outBleTimeout, bool& outLimitWarn) {
-  outSensorWarn = !aht20.isPresent() || !aht20.isValid() ||
-                  !bmp280.isPresent() || !bmp280.isValid() ||
+  outSensorWarn = !bmp280.isPresent() || !bmp280.isValid() ||
                   (od.hasPacket && od.sensorError);
   outBleTimeout = !od.hasPacket ? (millis() > BLE_TIMEOUT_MS) : ((millis() - od.lastRxMs) > BLE_TIMEOUT_MS);
 
   outLimitWarn = false;
   if (cfg.alertsEnabled) {
     if (!isnan(inTempC) && (inTempC < cfg.inTempMinC || inTempC > cfg.inTempMaxC)) outLimitWarn = true;
-    if (!isnan(inHumPct) && inHumPct > cfg.inHumMaxPct) outLimitWarn = true;
     if (od.hasPacket && !od.sensorError && !outBleTimeout) {
       if (od.tempC < cfg.outTempMinC || od.tempC > cfg.outTempMaxC) outLimitWarn = true;
     }
@@ -1814,7 +1719,7 @@ static void updateIndicatorsAndAlarm(const OutdoorData& od) {
   bool blueOn = previewOn || (!nightNow && (now < blueLedPulseUntilMs));
   setStatusLed(PIN_LED_BLUE, LED_CH_BLUE, blueOn);
 
-  // Красный (GPIO25): отказ AHT20/BMP280 / потеря BLE / выход за заданные пределы.
+  // Красный (GPIO25): отказ BMP280 / потеря BLE / выход за заданные пределы.
   if (!alarmActive) {
     bool sWarn = false, bWarn = false, lWarn = false;
     checkWarnings(od, sWarn, bWarn, lWarn);
@@ -1998,7 +1903,7 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
         saveSettings();
         screen = SCR_MENU;
       } else if (btn == BTN_MENU) {
-        if (editField < 5) {
+        if (editField < 4) {
           editField++;
         } else {
           saveSettings();
@@ -2011,7 +1916,6 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
         else if (editField == 2) cfg.inTempMaxC  = (int16_t)constrain(cfg.inTempMaxC  + dir, cfg.inTempMinC + 1, 50);
         else if (editField == 3) cfg.outTempMinC = (int16_t)constrain(cfg.outTempMinC + dir, -40, cfg.outTempMaxC - 1);
         else if (editField == 4) cfg.outTempMaxC = (int16_t)constrain(cfg.outTempMaxC + dir, cfg.outTempMinC + 1, 60);
-        else if (editField == 5) cfg.inHumMaxPct = (uint8_t)constrain((int)cfg.inHumMaxPct + dir, 30, 95);
       }
       break;
 
@@ -2037,25 +1941,13 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
       break;
 
     case SCR_CALIBRATION:
-      if (btn == BTN_BACK) {
+      if (btn == BTN_BACK || btn == BTN_MENU) {
         saveSettings();
         screen = SCR_MENU;
-      } else if (btn == BTN_MENU) {
-        if (editField < 1) {
-          editField++;
-        } else {
-          saveSettings();
-          screen = SCR_MENU;
-        }
       } else if (btn == BTN_UP || btn == BTN_DOWN) {
         int dir = (btn == BTN_UP) ? 1 : -1;
-        if (editField == 0) {
-          cfg.inTempOffHalfC = (int8_t)constrain((int)cfg.inTempOffHalfC + dir, -20, 20);
-          applyCalibration();
-        } else if (editField == 1) {
-          cfg.inHumOffsetPct = (int8_t)constrain((int)cfg.inHumOffsetPct + dir, -25, 25);
-          applyCalibration();
-        }
+        cfg.inTempOffHalfC = (int8_t)constrain((int)cfg.inTempOffHalfC + dir, -20, 20);
+        applyCalibration();
       }
       break;
 
@@ -2116,7 +2008,12 @@ static void renderMainScreen(const OutdoorData& od) {
   uint32_t now = millis();
   bool sWarn = false, bWarn = false, lWarn = false;
   checkWarnings(od, sWarn, bWarn, lWarn);
-  VentInfo vi = computeVentInfo(od, bWarn);
+  float delta3hHpa = NAN;
+  uint32_t trendSpanMs = 0;
+  WeatherForecast forecast = getWeatherForecast(now, delta3hHpa, trendSpanMs);
+  bool outdoorFresh = od.hasPacket && !od.sensorError && !bWarn;
+  bool frostWarn = outdoorFresh && od.tempC <= 2.5f && od.tempC >= -5.0f;
+  bool iceRisk = frostWarn && od.tempC <= 1.0f && od.humPct >= 75.0f;
   char outArrow = calcOutdoorTrendArrow(od, bWarn, now);
   bool nightNow = isNightTimeNow();
 
@@ -2130,19 +2027,17 @@ static void renderMainScreen(const OutdoorData& od) {
   }
 
   if (mainPage == 0) {
-    char tInBuf[8], hInBuf[5], tOutBuf[8], hOutBuf[5];
+    char tInBuf[8], tOutBuf[8], hOutBuf[5];
     fmtSignedTemp(tInBuf, sizeof(tInBuf), inTempC);
-    if (isnan(inHumPct)) snprintf(hInBuf, sizeof(hInBuf), "--%%");
-    else snprintf(hInBuf, sizeof(hInBuf), "%2.0f%%", (double)inHumPct);
-    snprintf(r1, sizeof(r1), "IN:%s\x01" "C RH:%s", tInBuf, hInBuf);
+    snprintf(r1, sizeof(r1), "IN:%s\x01" "C WX:%s", tInBuf, weatherForecastShort(forecast));
 
-    fmtSignedTemp(tOutBuf, sizeof(tOutBuf), (od.hasPacket && !od.sensorError) ? od.tempC : NAN);
-    if (!od.hasPacket || od.sensorError) snprintf(hOutBuf, sizeof(hOutBuf), "--%%");
+    fmtSignedTemp(tOutBuf, sizeof(tOutBuf), outdoorFresh ? od.tempC : NAN);
+    if (!outdoorFresh) snprintf(hOutBuf, sizeof(hOutBuf), "--%%");
     else snprintf(hOutBuf, sizeof(hOutBuf), "%2.0f%%", (double)od.humPct);
-    if (outArrow != ' ') {
-      snprintf(r2, sizeof(r2), "OUT:%s\x01" "C%c %s\x02OK ", tOutBuf, outArrow, hOutBuf);
+    if (outArrow != ' ' && outdoorFresh) {
+      snprintf(r2, sizeof(r2), "OUT:%s\x01" "C%c %s\x02OK", tOutBuf, outArrow, hOutBuf);
     } else {
-      const char* bleTag = (!od.hasPacket) ? "WAIT" : (od.sensorError ? "ERR!" : (bWarn ? "OLD!" : " OK "));
+      const char* bleTag = (!od.hasPacket) ? "--" : (od.sensorError ? "ERR" : (bWarn ? "OLD" : "OK"));
       snprintf(r2, sizeof(r2), "OUT:%s\x01" "C %s\x02%s", tOutBuf, hOutBuf, bleTag);
     }
 
@@ -2154,8 +2049,8 @@ static void renderMainScreen(const OutdoorData& od) {
       snprintf(r3, sizeof(r3), "WARN: NO BLE >180s! ");
     } else if (lWarn) {
       snprintf(r3, sizeof(r3), "ALERT: LIMIT EXCEED!");
-    } else if (vi.frostWarn && ((now / 3000UL) % 2) == 1) {
-      snprintf(r3, sizeof(r3), "%s", vi.iceRisk ? "WARN: ICE/FROST RISK" : "WARN: FROST RISK!   ");
+    } else if (frostWarn && ((now / 3000UL) % 2) == 1) {
+      snprintf(r3, sizeof(r3), "%s", iceRisk ? "WARN: ICE/FROST RISK" : "WARN: FROST RISK!   ");
     } else if (od.hasPacket) {
       uint32_t ageS = (now - od.lastRxMs) / 1000UL;
       if (ageS > 999UL) ageS = 999UL;
@@ -2164,30 +2059,16 @@ static void renderMainScreen(const OutdoorData& od) {
       snprintf(r3, sizeof(r3), "SENS:OK BLE: wait ");
     }
   } else {
-    // Страница проветривания: точка росы, конденсат, наружные условия и BLE.
-    if (vi.hasInDew) {
-      if (vi.condenseRisk) {
-        snprintf(r1, sizeof(r1), "Td:%+5.1f\x01" "C CONDENSE!", (double)vi.dewInC);
-      } else {
-        snprintf(r1, sizeof(r1), "Td:%+5.1f\x01" "C %-9s", (double)vi.dewInC, vi.comfort);
-      }
+    snprintf(r1, sizeof(r1), "FORECAST: %s", weatherForecastText(forecast));
+    snprintf(r2, sizeof(r2), "TREND: %s", weatherTrendText(forecast));
+    if (outdoorFresh) {
+      char tOutBuf[8], hOutBuf[5];
+      fmtSignedTemp(tOutBuf, sizeof(tOutBuf), od.tempC);
+      snprintf(hOutBuf, sizeof(hOutBuf), "%2.0f%%", (double)od.humPct);
+      snprintf(r3, sizeof(r3), "OUT:%s\x01" "C RH:%s", tOutBuf, hOutBuf);
     } else {
-      snprintf(r1, sizeof(r1), "Comfort: %-11s", vi.comfort);
+      snprintf(r3, sizeof(r3), "OUT:WAITING FOR BLE");
     }
-
-    if (vi.hasOutData) {
-      if (vi.frostWarn && ((now / 3000UL) % 2) == 1) {
-        snprintf(r2, sizeof(r2), "%s:%+5.1f\x01" "C  ",
-                 vi.iceRisk ? "ICE RISK " : "FROST!Out", (double)od.tempC);
-      } else {
-        snprintf(r2, sizeof(r2), "Vent:%-8s %+5.1fg", vi.advice8, (double)vi.ahDiffGm3);
-      }
-    } else {
-      snprintf(r2, sizeof(r2), "Vent: wait BLE data ");
-    }
-
-    if (od.hasPacket) snprintf(r3, sizeof(r3), "BLE:%4ddBm [DN]=Home", od.rssi);
-    else snprintf(r3, sizeof(r3), "BLE:no sig [DN]=Home");
   }
 
   lcd.printLine(0, r0);
@@ -2273,7 +2154,7 @@ static void renderEditLimitsScreen() {
     snprintf(r1, sizeof(r1), "%cOutMin:%+3d  %cMax:%+3d",
              (editField == 3) ? '\x04' : ' ', cfg.outTempMinC,
              (editField == 4) ? '\x04' : ' ', cfg.outTempMaxC);
-    snprintf(r2, sizeof(r2), "%cInHumMax: %2u%%", (editField == 5) ? '\x04' : ' ', cfg.inHumMaxPct);
+    snprintf(r2, sizeof(r2), "Room sensor: BMP280");
   }
   snprintf(r3, sizeof(r3), "[UP/DN]Val [MN]=Next");
   lcd.printLine(0, "== ALERT LIMITS ====");
@@ -2298,14 +2179,11 @@ static void renderEditNightScreen() {
 }
 
 static void renderCalibrationScreen() {
-  static const char* fNames[2] = {"T.Off", "H.Off"};
   char r1[21], r2[21], r3[21];
   float tOff = (float)cfg.inTempOffHalfC * 0.5f;
-  snprintf(r1, sizeof(r1), "%cT:%+4.1f\x01" "C %cH:%+3d%%",
-           (editField == 0) ? '\x04' : ' ', (double)tOff,
-           (editField == 1) ? '\x04' : ' ', (int)cfg.inHumOffsetPct);
-  snprintf(r2, sizeof(r2), "BMP280 T/P AHT20 RH");
-  snprintf(r3, sizeof(r3), "Edit:%-5s [OK=Next]", fNames[editField]);
+  snprintf(r1, sizeof(r1), "Temp offset:%+4.1fC", (double)tOff);
+  snprintf(r2, sizeof(r2), "Sensor: BMP280");
+  snprintf(r3, sizeof(r3), "[UP/DN]Adj [BK]Back");
   lcd.printLine(0, "=== CALIBRATION ====");
   lcd.printLine(1, r1);
   lcd.printLine(2, r2);
@@ -2318,10 +2196,10 @@ static void renderStatsScreen() {
     lcd.printLine(0, "== STATS: INDOOR ===");
     if (stats.hasIn) {
       snprintf(r1, sizeof(r1), "T:%+5.1f..%+5.1f\x01" "C", (double)stats.minInT, (double)stats.maxInT);
-      snprintf(r2, sizeof(r2), "H:%4.0f ..%4.0f%%", (double)stats.minInH, (double)stats.maxInH);
+      snprintf(r2, sizeof(r2), "Source: BMP280");
     } else {
       snprintf(r1, sizeof(r1), "T: no data");
-      snprintf(r2, sizeof(r2), "H: no data");
+      snprintf(r2, sizeof(r2), "Waiting for BMP280");
     }
   } else {
     lcd.printLine(0, "== STATS: OUTDOOR ==");
@@ -2342,12 +2220,17 @@ static void renderDiagnosticsScreen(const OutdoorData& od) {
   if (diagTestRunning) return;
   char r1[21], r2[21], r3[21];
   if (diagPage == 0) {
-    snprintf(r1, sizeof(r1), "AHT RH:%s BMP:%s",
-             (aht20.isPresent() && aht20.isValid()) ? "OK" : "ERR",
-             !bmp280.isPresent() ? "NO" : (bmp280.isValid() ? "OK" : "ERR"));
-    snprintf(r2, sizeof(r2), "LCD:0x%02X RTC:%s",
-             lcd.address(), rtcValid ? "OK" : "ERR");
-    snprintf(r3, sizeof(r3), "[UP]Test   [DN]Page");
+    char tbuf[8];
+    fmtSignedTemp(tbuf, sizeof(tbuf), inTempC);
+    snprintf(r1, sizeof(r1), "BMP280:%s RTC:%s",
+             (bmp280.isPresent() && bmp280.isValid()) ? "OK" : "ERR",
+             rtcValid ? "OK" : "ERR");
+    if (isnan(inPressHpa)) {
+      snprintf(r2, sizeof(r2), "T:%sC P:----hPa", tbuf);
+    } else {
+      snprintf(r2, sizeof(r2), "T:%sC P:%4.0fhPa", tbuf, (double)inPressHpa);
+    }
+    snprintf(r3, sizeof(r3), "[UP]Test [DN]Page");
   } else {
     uint32_t anyCnt = 0;
     uint32_t lostCnt = 0;
@@ -2443,12 +2326,11 @@ static void i2cRecoverAndScan() {
 }
 
 static void printDiagReport(uint32_t now, const OutdoorData& od) {
-  Serial.printf("[DIAG] rst=%d I2C=%u,%u->%u,%u[%s] LCD=0x%02X(bl=%d) AHT=%d/%d BMP=%02X/%d RTC=%d(%02X,%02X) stuckBtn=%d%d%d%d\n",
+  Serial.printf("[DIAG] rst=%d I2C=%u,%u->%u,%u[%s] LCD=0x%02X(bl=%d) BMP=%02X/%d RTC=%d(%02X,%02X) stuckBtn=%d%d%d%d\n",
                 bootResetReason,
                 (unsigned)i2cSdaBoot, (unsigned)i2cSclBoot,
                 (unsigned)i2cSdaPost, (unsigned)i2cSclPost, i2cScanList,
                 lcd.isPresent() ? lcd.address() : 0, (int)lcd.getBacklight(),
-                (int)aht20.isPresent(), (int)aht20.isValid(),
                 (unsigned)bmp280.address(), (int)bmp280.isValid(),
                 (int)rtcValid, (unsigned)rtc.lastRaw0(), (unsigned)rtc.lastRaw1(),
                 (int)btnStuckAtBoot[0], (int)btnStuckAtBoot[1],
@@ -2463,19 +2345,22 @@ static void printDiagReport(uint32_t now, const OutdoorData& od) {
   portEXIT_CRITICAL(&bleMux);
   bool sWarn = false, bWarn = false, lWarn = false;
   checkWarnings(od, sWarn, bWarn, lWarn);
-  VentInfo vi = computeVentInfo(od, bWarn);
-  Serial.printf("[STAT] up=%lus scr=%u BTN=%d%d%d%d warn=%d%d%d T=%.1fC H=%.0f%% Td=%.1fC V=%s night=%d Chm=%d Auto=%d LED=%u%% BLE_rx=%lu(lost=%lu,any=%lu,gap=%lu,st=%d/%d) buzz=%d\n",
+  float delta3hHpa = NAN;
+  uint32_t trendSpanMs = 0;
+  WeatherForecast forecast = getWeatherForecast(now, delta3hHpa, trendSpanMs);
+  Serial.printf("[STAT] up=%lus scr=%u BTN=%d%d%d%d warn=%d%d%d T=%.1fC WX=%s dP3h=%+.2fhPa span=%lum night=%d Chm=%d Auto=%d LED=%u%% BLE_rx=%lu(lost=%lu,any=%lu,gap=%lu,st=%d/%d) buzz=%d\n",
                 (unsigned long)(now / 1000UL), (unsigned)screen,
                 digitalRead(PIN_BTN_MENU), digitalRead(PIN_BTN_UP),
                 digitalRead(PIN_BTN_DOWN), digitalRead(PIN_BTN_BACK),
                 (int)sWarn, (int)bWarn, (int)lWarn,
-                (double)inTempC, (double)inHumPct, (double)vi.dewInC, vi.advice8,
+                (double)inTempC, weatherForecastText(forecast),
+                (double)delta3hHpa, (unsigned long)(trendSpanMs / 60000UL),
                 (int)isNightTimeNow(), (int)cfg.hourChime, (int)cfg.autoPage,
                 (unsigned)cfg.ledBrightPct,
                 (unsigned long)bleRxCount, (unsigned long)lostCnt, (unsigned long)anyCnt, (unsigned long)gapCnt,
                 bleGapParamStatus, bleGapStartStatus,
                 (int)(buzzerToneActive || alarmActive || diagTestRunning));
-  Serial.printf("[BMP] ok=%d addr=0x%02X id=0x%02X T=%.2fC P=%.2fhPa (Serial only) adcP=%ld adcT=%ld\n",
+  Serial.printf("[BMP] ok=%d addr=0x%02X id=0x%02X T=%.2fC P=%.2fhPa adcP=%ld adcT=%ld\n",
                 (int)bmp280.isValid(), (unsigned)bmp280.address(), (unsigned)bmp280.chipId(),
                 (double)bmp280.lastTempC(), (double)inPressHpa,
                 (long)bmp280.lastAdcP(), (long)bmp280.lastAdcT());
@@ -2526,21 +2411,19 @@ void setup() {
 
   if (lcd.begin()) {
     lcd.setBacklight(true);
-    lcd.printLine(0, "ROOM AHT20+BMP280");
-    lcd.printLine(1, "AHT20 RH 0x38");
-    lcd.printLine(2, "BMP280 T/P 0x76/77");
-    lcd.printLine(3, "I2C SDA21/SCL22");
+    lcd.printLine(0, "INDOOR WEATHER");
+    lcd.printLine(1, "BMP280 + FORECAST");
+    lcd.printLine(2, "Starting...");
+    lcd.printLine(3, "");
     Serial.printf("[LCD] Found at 0x%02X\n", lcd.address());
   } else {
     Serial.println(F("[LCD] Not found at 0x27 or 0x3F!"));
   }
 
-  bool okAht = aht20.begin();
   bool okBmp = bmp280.begin();
   rtc.begin(PIN_RTC_RST, PIN_RTC_DAT, PIN_RTC_CLK);
   rtcValid = rtc.readTime(nowDt);
 
-  Serial.printf("[AHT20] %s (expected 0x38)\n", okAht ? "ACK" : "NOT FOUND/INIT ERROR");
   Serial.printf("[BMP280] %s addr=0x%02X id=0x%02X\n",
                 okBmp ? "READY" : "NOT FOUND/INIT ERROR",
                 (unsigned)bmp280.address(), (unsigned)bmp280.chipId());
@@ -2554,24 +2437,6 @@ void setup() {
   }
   Serial.printf("[DS1302] %s\n", rtcValid ? "OK" : "CLOCK HALTED/ERROR");
 
-  // AHT20 supplies room RH only; its temperature reading is deliberately ignored.
-  float ahtTemp = NAN, roomH = NAN;
-  if (aht20.trigger()) {
-    delay(90);
-    if (aht20.poll(ahtTemp, roomH)) {
-      rawInHumPct = roomH;
-      ahtFailStreak = 0;
-      Serial.printf("[AHT20] OK RH=%.1f%%\n", (double)roomH);
-    } else {
-      rawInHumPct = NAN;
-      ahtFailStreak = 1;
-      Serial.println(F("[AHT20] READ ERROR (check SDA/SCL, 3V3, GND, address 0x38)"));
-    }
-  } else {
-    rawInHumPct = NAN;
-    ahtFailStreak = 1;
-    Serial.println(F("[AHT20] TRIGGER ERROR (check I2C address 0x38)"));
-  }
   float bmpTemp = NAN, bmpPressHpa = NAN, bmpPressMm = NAN;
   if (bmp280.read(bmpTemp, bmpPressHpa, bmpPressMm)) {
     rawInTempC = bmpTemp;
@@ -2586,8 +2451,9 @@ void setup() {
   }
   applyCalibration();
   updateIndoorStats();
-  lastSensorStartMs = millis();
-  lastBmpReadMs = lastSensorStartMs;
+  uint32_t sensorStartMs = millis();
+  lastBmpReadMs = sensorStartMs;
+  recordPressureSample(inPressHpa, sensorStartMs);
 
   lcd.printLine(2, " Init BLE radio...  ");
   Serial.println(F("[BLE] Initializing..."));
@@ -2617,13 +2483,13 @@ void setup() {
   delay(100);
   if (lcd.begin()) {
     lcd.setBacklight(true);
-    lcd.printLine(0, "ROOM AHT20+BMP280");
-    lcd.printLine(1, okAht ? "AHT20 RH OK" : "AHT20 RH ERROR");
-    lcd.printLine(2, okBmp ? "BMP280 T/P OK" : "BMP280 T/P ERROR");
-    lcd.printLine(3, "GPIO4 unused indoors");
+    lcd.printLine(0, "INDOOR WEATHER");
+    lcd.printLine(1, okBmp ? "BMP280 READY" : "BMP280 ERROR");
+    lcd.printLine(2, "Forecast: learning");
+    lcd.printLine(3, "BLE scan started");
   }
 
-  Serial.println(F("[FW] ROOM: AHT20 RH + BMP280 T/P; I2C SDA=21 SCL=22; indoor GPIO4 unused"));
+  Serial.println(F("[FW] INDOOR: BMP280 temperature + barometric forecast; outdoor data via BLE"));
   delay(1200);  // Keep the sensor/profile splash visible after BLE scanning has started.
   digitalWrite(PIN_BUZZER, LOW);
   delay(200);
@@ -2708,28 +2574,7 @@ void loop() {
                   (unsigned long)bleLostCount);
   }
 
-  // 3. AHT20 supplies RH only; BMP280 supplies room temperature and pressure.
-  if (aht20.isMeasuring()) {
-    float ignoredAhtTemp = NAN, h = NAN;
-    if (aht20.poll(ignoredAhtTemp, h)) {
-      rawInHumPct = h;
-      ahtFailStreak = 0;
-      applyCalibration();
-      updateIndoorStats();
-    } else if (!aht20.isMeasuring()) {
-      rawInHumPct = NAN;
-      if (ahtFailStreak < 250) ahtFailStreak++;
-      applyCalibration();
-    }
-  } else if ((now - lastSensorStartMs) >= SENSOR_PERIOD_MS) {
-    lastSensorStartMs = now;
-    if (!aht20.trigger()) {
-      rawInHumPct = NAN;
-      if (ahtFailStreak < 250) ahtFailStreak++;
-      applyCalibration();
-    }
-  }
-
+  // BMP280 supplies room temperature and the barometric trend used by the outlook.
   if ((now - lastBmpReadMs) >= SENSOR_PERIOD_MS) {
     lastBmpReadMs = now;
     float bmpTemp = NAN, bmpPressHpa = NAN, bmpPressMm = NAN;
@@ -2737,6 +2582,7 @@ void loop() {
       rawInTempC = bmpTemp;
       inPressHpa = bmpPressHpa;
       bmpFailStreak = 0;
+      recordPressureSample(inPressHpa, now);
     } else {
       rawInTempC = NAN;
       inPressHpa = NAN;
@@ -2746,23 +2592,19 @@ void loop() {
     updateIndoorStats();
   }
 
-  // Recover the shared bus after repeated sensor errors; then re-probe LCD and both sensors separately.
-  if ((ahtFailStreak >= 5 || bmpFailStreak >= 5) &&
+  // Recover the shared bus after repeated BMP280 read errors; then re-probe LCD and BMP280.
+  if (bmpFailStreak >= 5 &&
       (now - lastI2cRecoverMs) >= I2C_RECOVER_COOLDOWN_MS) {
     lastI2cRecoverMs = now;
-    Serial.printf("[I2C] Recovery requested AHT-fail=%u BMP-fail=%u\n",
-                  (unsigned)ahtFailStreak, (unsigned)bmpFailStreak);
+    Serial.printf("[I2C] Recovery requested BMP-fail=%u\n", (unsigned)bmpFailStreak);
     i2cRecoverAndScan();
     bool recLcd = lcd.begin();
     if (recLcd) lcd.setBacklight(!isNightTimeNow() && cfg.backlightOn);
-    bool recAht = aht20.begin();
     bool recBmp = bmp280.begin();
-    ahtFailStreak = 0;
     bmpFailStreak = 0;
-    lastSensorStartMs = now;
     lastBmpReadMs = now;
-    Serial.printf("[I2C] Recovered scan=[%s] LCD=%d AHT20=%d BMP280=%d addr=0x%02X id=0x%02X lines=%u/%u\n",
-                  i2cScanList, (int)recLcd, (int)recAht, (int)recBmp,
+    Serial.printf("[I2C] Recovered scan=[%s] LCD=%d BMP280=%d addr=0x%02X id=0x%02X lines=%u/%u\n",
+                  i2cScanList, (int)recLcd, (int)recBmp,
                   (unsigned)bmp280.address(), (unsigned)bmp280.chipId(),
                   (unsigned)i2cSdaPost, (unsigned)i2cSclPost);
   }

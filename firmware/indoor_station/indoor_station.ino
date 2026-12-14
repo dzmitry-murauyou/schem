@@ -7,9 +7,11 @@
  *  Внешние библиотеки НЕ требуются (все драйверы I2C/DS1302/LCD встроенные).
  *
  *  Комнатные датчики и LCD используют I2C (SDA=GPIO21, SCL=GPIO22, 100 кГц):
- *    - AHT20 (0x38): температура и влажность; BMP280 (0x76/0x77): давление.
+ *    - AHT20 (0x38): комнатная относительная влажность; собственная температура не используется.
+ *    - BMP280 (только chip ID 0x58, адрес 0x76/0x77): комнатная температура и давление.
+ *    - Давление доступно в Serial diagnostics; на LCD оно не выводится.
  *    - GPIO4 во внутреннем блоке не используется; наружный DHT22 передаёт данные по BLE.
- *    - LCD 2004 / PCF8574: поиск 0x27/0x3F; давление на LCD не выводится.
+ *    - LCD 2004 / PCF8574: поиск 0x27/0x3F.
  *    - J_SENSOR по netlist: 1=3.3V, 2=GND, 3=SCL, 4=SDA.
  *      Питание сенсорного модуля — 3.3 В, общий GND; SDA/SCL должны быть
  *      подтянуты к 3.3 В. Перед подключением проверить уровни подтяжек LCD:
@@ -554,7 +556,7 @@ private:
 };
 
 // ============================================================================
-//  5. ДРАЙВЕР БАРОМЕТРА BMP280 (I2C 0x76 ИЛИ 0x77)
+//  5. ДРАЙВЕР ДАТЧИКА BMP280 (ТЕМПЕРАТУРА + ДАВЛЕНИЕ; I2C 0x76 ИЛИ 0x77)
 // ============================================================================
 class Bmp280Sensor {
 public:
@@ -565,7 +567,7 @@ public:
     _valid = false;
     for (uint8_t a : addrs) {
       uint8_t id = read8(a, 0xD0);
-      if (id == 0x58 || id == 0x60) {  // 0x58 = BMP280, 0x60 = BME280
+      if (id == 0x58) {  // BMP280 only; reject combo BME280 (chip ID 0x60)
         _addr = a;
         _chipId = id;
         break;
@@ -2302,7 +2304,7 @@ static void renderCalibrationScreen() {
   snprintf(r1, sizeof(r1), "%cT:%+4.1f\x01" "C %cH:%+3d%%",
            (editField == 0) ? '\x04' : ' ', (double)tOff,
            (editField == 1) ? '\x04' : ' ', (int)cfg.inHumOffsetPct);
-  snprintf(r2, sizeof(r2), "AHT20+BMP280 I2C");
+  snprintf(r2, sizeof(r2), "BMP280 T/P AHT20 RH");
   snprintf(r3, sizeof(r3), "Edit:%-5s [OK=Next]", fNames[editField]);
   lcd.printLine(0, "=== CALIBRATION ====");
   lcd.printLine(1, r1);
@@ -2340,7 +2342,7 @@ static void renderDiagnosticsScreen(const OutdoorData& od) {
   if (diagTestRunning) return;
   char r1[21], r2[21], r3[21];
   if (diagPage == 0) {
-    snprintf(r1, sizeof(r1), "AHT:%s BMP:%s",
+    snprintf(r1, sizeof(r1), "AHT RH:%s BMP:%s",
              (aht20.isPresent() && aht20.isValid()) ? "OK" : "ERR",
              !bmp280.isPresent() ? "NO" : (bmp280.isValid() ? "OK" : "ERR"));
     snprintf(r2, sizeof(r2), "LCD:0x%02X RTC:%s",
@@ -2525,8 +2527,8 @@ void setup() {
   if (lcd.begin()) {
     lcd.setBacklight(true);
     lcd.printLine(0, "ROOM AHT20+BMP280");
-    lcd.printLine(1, "AHT20 T/RH 0x38");
-    lcd.printLine(2, "BMP280 P 0x76/77");
+    lcd.printLine(1, "AHT20 RH 0x38");
+    lcd.printLine(2, "BMP280 T/P 0x76/77");
     lcd.printLine(3, "I2C SDA21/SCL22");
     Serial.printf("[LCD] Found at 0x%02X\n", lcd.address());
   } else {
@@ -2552,35 +2554,35 @@ void setup() {
   }
   Serial.printf("[DS1302] %s\n", rtcValid ? "OK" : "CLOCK HALTED/ERROR");
 
-  // Первые измерения независимы: отказ одного датчика не блокирует другой или LCD.
-  float roomT = NAN, roomH = NAN;
+  // AHT20 supplies room RH only; its temperature reading is deliberately ignored.
+  float ahtTemp = NAN, roomH = NAN;
   if (aht20.trigger()) {
     delay(90);
-    if (aht20.poll(roomT, roomH)) {
-      rawInTempC = roomT;
+    if (aht20.poll(ahtTemp, roomH)) {
       rawInHumPct = roomH;
       ahtFailStreak = 0;
-      Serial.printf("[AHT20] OK T=%.1fC RH=%.1f%%\n", (double)roomT, (double)roomH);
+      Serial.printf("[AHT20] OK RH=%.1f%%\n", (double)roomH);
     } else {
-      rawInTempC = NAN;
       rawInHumPct = NAN;
       ahtFailStreak = 1;
       Serial.println(F("[AHT20] READ ERROR (check SDA/SCL, 3V3, GND, address 0x38)"));
     }
   } else {
-    rawInTempC = NAN;
     rawInHumPct = NAN;
     ahtFailStreak = 1;
     Serial.println(F("[AHT20] TRIGGER ERROR (check I2C address 0x38)"));
   }
   float bmpTemp = NAN, bmpPressHpa = NAN, bmpPressMm = NAN;
   if (bmp280.read(bmpTemp, bmpPressHpa, bmpPressMm)) {
+    rawInTempC = bmpTemp;
     inPressHpa = bmpPressHpa;
     bmpFailStreak = 0;
+    Serial.printf("[BMP280] OK T=%.1fC P=%.1fhPa\n", (double)bmpTemp, (double)bmpPressHpa);
   } else {
+    rawInTempC = NAN;
     inPressHpa = NAN;
     bmpFailStreak = 1;
-    Serial.println(F("[BMP280] FIRST READ ERROR (expected address 0x76 or 0x77)"));
+    Serial.println(F("[BMP280] FIRST READ ERROR (expected chip ID 0x58 at 0x76 or 0x77)"));
   }
   applyCalibration();
   updateIndoorStats();
@@ -2616,12 +2618,12 @@ void setup() {
   if (lcd.begin()) {
     lcd.setBacklight(true);
     lcd.printLine(0, "ROOM AHT20+BMP280");
-    lcd.printLine(1, okAht ? "AHT20 0x38 OK" : "AHT20 0x38 ERROR");
-    lcd.printLine(2, okBmp ? "BMP280 OK" : "BMP280 ERROR");
+    lcd.printLine(1, okAht ? "AHT20 RH OK" : "AHT20 RH ERROR");
+    lcd.printLine(2, okBmp ? "BMP280 T/P OK" : "BMP280 T/P ERROR");
     lcd.printLine(3, "GPIO4 unused indoors");
   }
 
-  Serial.println(F("[FW] ROOM AHT20+BMP280; I2C SDA=21 SCL=22; GPIO4 unused indoors"));
+  Serial.println(F("[FW] ROOM: AHT20 RH + BMP280 T/P; I2C SDA=21 SCL=22; indoor GPIO4 unused"));
   delay(1200);  // Keep the sensor/profile splash visible after BLE scanning has started.
   digitalWrite(PIN_BUZZER, LOW);
   delay(200);
@@ -2706,17 +2708,15 @@ void loop() {
                   (unsigned long)bleLostCount);
   }
 
-  // 3. AHT20: asynchronous T/RH read; BMP280 pressure read is diagnostic-only (Serial, never LCD).
+  // 3. AHT20 supplies RH only; BMP280 supplies room temperature and pressure.
   if (aht20.isMeasuring()) {
-    float t = NAN, h = NAN;
-    if (aht20.poll(t, h)) {
-      rawInTempC = t;
+    float ignoredAhtTemp = NAN, h = NAN;
+    if (aht20.poll(ignoredAhtTemp, h)) {
       rawInHumPct = h;
       ahtFailStreak = 0;
       applyCalibration();
       updateIndoorStats();
     } else if (!aht20.isMeasuring()) {
-      rawInTempC = NAN;
       rawInHumPct = NAN;
       if (ahtFailStreak < 250) ahtFailStreak++;
       applyCalibration();
@@ -2724,7 +2724,6 @@ void loop() {
   } else if ((now - lastSensorStartMs) >= SENSOR_PERIOD_MS) {
     lastSensorStartMs = now;
     if (!aht20.trigger()) {
-      rawInTempC = NAN;
       rawInHumPct = NAN;
       if (ahtFailStreak < 250) ahtFailStreak++;
       applyCalibration();
@@ -2735,12 +2734,16 @@ void loop() {
     lastBmpReadMs = now;
     float bmpTemp = NAN, bmpPressHpa = NAN, bmpPressMm = NAN;
     if (bmp280.read(bmpTemp, bmpPressHpa, bmpPressMm)) {
+      rawInTempC = bmpTemp;
       inPressHpa = bmpPressHpa;
       bmpFailStreak = 0;
     } else {
+      rawInTempC = NAN;
       inPressHpa = NAN;
       if (bmpFailStreak < 250) bmpFailStreak++;
     }
+    applyCalibration();
+    updateIndoorStats();
   }
 
   // Recover the shared bus after repeated sensor errors; then re-probe LCD and both sensors separately.

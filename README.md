@@ -100,13 +100,14 @@ inputs as `INPUT_PULLUP` (pressed = LOW).
 
 ### Indoor sensors: AHT20 + BMP280
 
-The current indoor firmware uses **AHT20 (0x38)** for room temperature and
-humidity and **BMP280 (0x76/0x77)** for pressure diagnostics over the shared
-I2C bus (`SDA/GPIO21`, `SCL/GPIO22`). Connect the modules to `J_SENSOR`:
-`1 = 3.3 V`, `2 = GND`, `3 = SCL/GPIO22`, `4 = SDA/GPIO21`. BMP280 pressure is
-reported to Serial only; it is not shown on the LCD. Do **not** wire an indoor
-sensor DATA pin to GPIO4. GPIO4 belongs to the outdoor firmware's **DHT22**
-data line, not an indoor DHT11.
+The indoor firmware uses **AHT20 (0x38)** for room relative humidity only;
+its temperature reading is ignored. **BMP280** (I2C address `0x76` or `0x77`,
+chip ID `0x58` only) supplies both room temperature and air pressure. A BME280
+(`0x60`) is not accepted. Connect the modules to `J_SENSOR` on the shared I2C
+bus (`SDA/GPIO21`, `SCL/GPIO22`): `1 = 3.3 V`, `2 = GND`, `3 = SCL/GPIO22`,
+`4 = SDA/GPIO21`. BMP280 pressure is reported to Serial diagnostics only; it
+is not shown on the LCD. Do **not** wire an indoor sensor DATA pin to GPIO4.
+GPIO4 belongs to the outdoor firmware's **DHT22** data line, not an indoor DHT11.
 
 The `J_SENSOR` supply is 3.3 V. A `5V` marking on a BMP280 breakout may refer
 to its input supply only; it does not prove that SDA/SCL are 5 V tolerant. Keep
@@ -117,7 +118,7 @@ an appropriate level shifter or 3.3 V pull-ups.
 If the room unit still displays `GPIO4 / DHT11`, it is running an older
 firmware image; editing or pushing the source does not flash the ESP32. Upload
 `firmware/indoor_station/indoor_station.ino` to the **indoor** board. That sketch
-uses AHT20 and BMP280 on I2C.
+uses AHT20 humidity and BMP280 temperature/pressure on I2C.
 
 ### Power reservoir
 

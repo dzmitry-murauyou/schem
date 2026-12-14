@@ -8,6 +8,7 @@
  *
  *  Комнатные датчики и LCD используют I2C (SDA=GPIO21, SCL=GPIO22, 100 кГц):
  *    - AHT20 (0x38): температура и влажность; BMP280 (0x76/0x77): давление.
+ *    - GPIO4 во внутреннем блоке не используется; наружный DHT22 передаёт данные по BLE.
  *    - LCD 2004 / PCF8574: поиск 0x27/0x3F; давление на LCD не выводится.
  *    - J_SENSOR по netlist: 1=3.3V, 2=GND, 3=SCL, 4=SDA.
  *      Питание сенсорного модуля — 3.3 В, общий GND; SDA/SCL должны быть
@@ -38,7 +39,7 @@
  *    [5]     seq (uint8_t)     — счётчик пакетов уличного блока
  *    [6..7]  temp_x100 (int16) — температура * 100 (например -1234 = -12.34 °C), INT16_MIN = ошибка
  *    [8..9]  hum_x10  (uint16) — влажность * 10 (например 654 = 65.4 %), 0xFFFF = ошибка
- *    [10]    flags (uint8_t)   — bit0: ошибка DHT22; bit1: внеочередной пакет по кнопке SB5
+ *    [10]    flags (uint8_t)   — bit0: ошибка DHT22 уличного блока; bit1: внеочередной пакет по кнопке SB5
  *    [11]    crc8 (uint8_t)    — CRC-8 (полином 0x31, init 0xFF) по байтам [2..10]
  * ============================================================================
  */
@@ -2523,10 +2524,10 @@ void setup() {
 
   if (lcd.begin()) {
     lcd.setBacklight(true);
-    lcd.printLine(0, " ESP32 METEOSTATION ");
-    lcd.printLine(1, "   Indoor Module    ");
-    lcd.printLine(2, " Init sensors...    ");
-    lcd.printLine(3, "                    ");
+    lcd.printLine(0, "ROOM AHT20+BMP280");
+    lcd.printLine(1, "AHT20 T/RH 0x38");
+    lcd.printLine(2, "BMP280 P 0x76/77");
+    lcd.printLine(3, "I2C SDA21/SCL22");
     Serial.printf("[LCD] Found at 0x%02X\n", lcd.address());
   } else {
     Serial.println(F("[LCD] Not found at 0x27 or 0x3F!"));
@@ -2614,8 +2615,14 @@ void setup() {
   delay(100);
   if (lcd.begin()) {
     lcd.setBacklight(true);
+    lcd.printLine(0, "ROOM AHT20+BMP280");
+    lcd.printLine(1, okAht ? "AHT20 0x38 OK" : "AHT20 0x38 ERROR");
+    lcd.printLine(2, okBmp ? "BMP280 OK" : "BMP280 ERROR");
+    lcd.printLine(3, "GPIO4 unused indoors");
   }
 
+  Serial.println(F("[FW] ROOM AHT20+BMP280; I2C SDA=21 SCL=22; GPIO4 unused indoors"));
+  delay(1200);  // Keep the sensor/profile splash visible after BLE scanning has started.
   digitalWrite(PIN_BUZZER, LOW);
   delay(200);
   lastStatsSaveMs = millis();

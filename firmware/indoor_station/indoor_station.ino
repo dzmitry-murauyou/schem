@@ -95,6 +95,7 @@ static const uint32_t STATS_SAVE_INTERVAL_MS = 600000UL;  // запись min/ma
 static const uint32_t NIGHT_WAKE_MS          = 20000UL;   // пробуждение экрана в ночном режиме по кнопке (20 с)
 static const uint32_t AUTO_PAGE_INTERVAL_MS  = 8000UL;    // интервал автоперелистывания страниц в режиме Auto-Page
 static const uint32_t AUTO_PAGE_PAUSE_MS     = 30000UL;   // пауза автоперелистывания после ручного нажатия кнопки
+static const int      TEMP_OFFSET_MAX_HALF_C = 40;        // ±20 °C с шагом 0,5 °C
 static const uint8_t  ALARM_SNOOZE_MIN       = 5;         // длительность отсрочки будильника (Snooze), мин
 static const uint32_t ALARM_MAX_RING_MS      = 180000UL;  // автоотключение будильника через 3 минуты
 static const uint8_t  OUT_HIST_LEN           = 12;        // история уличной температуры для расчёта тренда °C/ч
@@ -130,7 +131,7 @@ struct Settings {
   bool    nightModeEnabled;
   uint8_t nightStartHour;
   uint8_t nightEndHour;
-  int8_t  inTempOffHalfC;   // поправка комнатной температуры в шагах по 0.5 °C (-20..+20)
+  int8_t  inTempOffHalfC;   // поправка комнатной температуры: -40..+40 шагов по 0.5 °C
   bool    hourChime;        // дневной мягкий сигнал начала часа
   bool    autoPage;         // автоперелистывание страниц главного экрана
   uint8_t ledBrightPct;     // программная яркость светодиодов HL1..HL3 в % (5..100)
@@ -1169,7 +1170,7 @@ static void loadNvs() {
   cfg.nightModeEnabled = prefs.getBool("n_on", false);
   cfg.nightStartHour   = prefs.getUChar("n_sh", 23);
   cfg.nightEndHour     = prefs.getUChar("n_eh", 7);
-  cfg.inTempOffHalfC   = (int8_t)constrain((int)prefs.getShort("t_off", 0), -20, 20);
+  cfg.inTempOffHalfC   = (int8_t)constrain((int)prefs.getShort("t_off", 0), -TEMP_OFFSET_MAX_HALF_C, TEMP_OFFSET_MAX_HALF_C);
   cfg.hourChime        = prefs.getBool("chime", false);
   cfg.autoPage         = prefs.getBool("autopg", false);
   cfg.ledBrightPct     = (uint8_t)constrain((int)prefs.getUChar("led_pct", 25), 5, 100);
@@ -1953,7 +1954,7 @@ static void handleInput(ButtonId btn, const OutdoorData& od) {
         screen = SCR_MENU;
       } else if (btn == BTN_UP || btn == BTN_DOWN) {
         int dir = (btn == BTN_UP) ? 1 : -1;
-        cfg.inTempOffHalfC = (int8_t)constrain((int)cfg.inTempOffHalfC + dir, -20, 20);
+        cfg.inTempOffHalfC = (int8_t)constrain((int)cfg.inTempOffHalfC + dir, -TEMP_OFFSET_MAX_HALF_C, TEMP_OFFSET_MAX_HALF_C);
         applyCalibration();
       }
       break;

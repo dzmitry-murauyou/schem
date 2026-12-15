@@ -1710,13 +1710,20 @@ static void updateIndicatorsAndAlarm(const OutdoorData& od) {
 
   bool previewOn = (ledPreviewUntilMs != 0) && ((int32_t)(ledPreviewUntilMs - now) > 0);
   if (!previewOn) ledPreviewUntilMs = 0;
+  if (previewOn) {
+    // Яркость проверяется только центральным зелёным HL2 (GPIO26); HL1/HL3 гасим.
+    setStatusLed(PIN_LED_RED,   LED_CH_RED,   false);
+    setStatusLed(PIN_LED_GREEN, LED_CH_GREEN, true);
+    setStatusLed(PIN_LED_BLUE,  LED_CH_BLUE,  false);
+    return;
+  }
 
   // Зелёный (GPIO26): короткая вспышка раз в 2 с как индикатор нормальной работы (отключается ночью)
-  bool greenOn = previewOn || (!nightNow && ((now % 2000UL) < 80UL));
+  bool greenOn = !nightNow && ((now % 2000UL) < 80UL);
   setStatusLed(PIN_LED_GREEN, LED_CH_GREEN, greenOn);
 
   // Синий (GPIO33): импульс 250 мс при каждом новом BLE-пакете (отключается ночью)
-  bool blueOn = previewOn || (!nightNow && (now < blueLedPulseUntilMs));
+  bool blueOn = !nightNow && (now < blueLedPulseUntilMs);
   setStatusLed(PIN_LED_BLUE, LED_CH_BLUE, blueOn);
 
   // Красный (GPIO25): отказ BMP280 / потеря BLE / выход за заданные пределы.
